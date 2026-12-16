@@ -135,7 +135,7 @@ directory, so finished downloads show up in the library.
 
 Every release publishes `ghcr.io/mrt-coder/songkey` for `linux/amd64` and
 `linux/arm64` (a Raspberry Pi works), so nothing is compiled on the server.
-Tags: `latest`, `0.1` and `0.1.0`.
+Tags: `latest`, `0.2` and `0.2.0`.
 
 Put [`songkey.yml`](songkey.yml) and your `.env` in one folder:
 
@@ -151,7 +151,7 @@ On first run the catalog is empty, so songkey seeds it from the playlist named
 in `NAVIDROME_PLAYLIST` — one API call instead of a filesystem scan. The log
 reports how many tracks it indexed.
 
-The compose file pins `0.1` rather than `latest`: it follows every `0.1.x` fix,
+The compose file pins `0.2` rather than `latest`: it follows every `0.2.x` fix,
 but a new minor version may change configuration or replies while the project
 is below 1.0. Move the tag by hand after reading the release notes.
 

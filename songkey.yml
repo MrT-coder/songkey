@@ -13,9 +13,9 @@
 
 services:
   songkey:
-    # "0.1" follows every 0.1.x fix but never jumps to 0.2, which may change
+    # "0.2" follows every 0.2.x fix but never jumps to 0.3, which may change
     # configuration or replies. Move it by hand after reading the release notes.
-    image: ghcr.io/mrt-coder/songkey:0.1
+    image: ghcr.io/mrt-coder/songkey:0.2
     container_name: songkey
     restart: unless-stopped
 
