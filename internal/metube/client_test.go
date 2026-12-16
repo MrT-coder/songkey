@@ -90,3 +90,35 @@ func TestHistoryErrors(t *testing.T) {
 		t.Error("History() with a bad body returned no error")
 	}
 }
+
+func TestOldAnswersAreNotTakenForNewOnes(t *testing.T) {
+	asked := time.Date(2026, 12, 16, 14, 53, 2, 0, time.UTC)
+	old, fresh := asked.Add(-time.Hour), asked.Add(time.Second)
+	url := "https://www.youtube.com/watch?v=x"
+
+	h := History{{URL: url, Where: Errored, Added: old}}
+	if got, ok := h.FindSince("x", asked); ok {
+		t.Errorf("FindSince() = %+v, want the earlier failure ignored", got)
+	}
+	h = append(h, Entry{URL: url, Where: Errored, Message: "new", Added: fresh})
+	if got, ok := h.FindSince("x", asked); !ok || got.Message != "new" {
+		t.Errorf("FindSince() = %+v, %v; want the new failure", got, ok)
+	}
+	// A repeated download is listed next to the finished one it replaces.
+	h = History{{URL: url, Where: Finished, Added: fresh}, {URL: url, Where: InQueue, Added: old}}
+	if got, _ := h.FindSince("x", asked); got.Where != InQueue {
+		t.Errorf("FindSince() = %+v, want the download in progress", got)
+	}
+}
+
+func TestHistoryReadsWhenMeTubeReceivedIt(t *testing.T) {
+	body := `{"done":[{"url":"https://www.youtube.com/watch?v=z","status":"finished","title":"T","folder":"F","format":"mp3","timestamp":1797450782145343113}],"queue":[],"pending":[]}`
+	h, err := historyServer(t, http.StatusOK, body).History(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := h.Find("z")
+	if got.Added.Unix() != 1797450782 || got.Title != "T" || got.Folder != "F" || got.Format != "mp3" {
+		t.Errorf("entry = %+v", got)
+	}
+}

@@ -37,15 +37,49 @@ type jobView struct {
 	Attempts int       `json:"attempts"`
 	Created  time.Time `json:"created"`
 	Updated  time.Time `json:"updated"`
+
+	// Stage is where the job is, or where it broke.
+	Stage string `json:"stage,omitempty"`
+	// Retries counts automatic attempts; NextTry is set while one is due.
+	Retries int        `json:"retries"`
+	NextTry *time.Time `json:"next_try,omitempty"`
+	// Playlist is set on the job of a playlist request, Batch on its songs.
+	Playlist string `json:"playlist,omitempty"`
+	Batch    string `json:"batch,omitempty"`
+	Source   string `json:"source,omitempty"`
+}
+
+// eventView is one recorded step of a job.
+type eventView struct {
+	Time   time.Time `json:"time"`
+	State  string    `json:"state"`
+	Stage  string    `json:"stage,omitempty"`
+	Detail string    `json:"detail,omitempty"`
+}
+
+// jobDetailView is a job with its history and, for a playlist, its songs.
+type jobDetailView struct {
+	jobView
+	Events []eventView `json:"events"`
+	Songs  []jobView   `json:"songs,omitempty"`
 }
 
 func viewJob(j catalog.Pending) jobView {
-	return jobView{
+	v := jobView{
 		ID: j.ID, State: string(j.State), VideoID: j.VideoID, URL: j.URL,
 		Title: j.Title, Artist: j.Artist, Duration: j.Duration, Reason: j.Reason,
 		Filename: j.Filename, Force: j.Force, Attempts: j.Attempts,
 		Created: j.Created, Updated: j.Updated,
+		Stage: string(j.Stage), Retries: j.Retries, Playlist: j.Playlist,
+		Batch: j.Batch, Source: j.Source,
 	}
+	if j.Playlist != "" {
+		v.VideoID = "" // the index key of a playlist job is not a video
+	}
+	if j.State == catalog.StateRetrying {
+		v.NextTry = &j.NextTry
+	}
+	return v
 }
 
 func viewJobs(list []catalog.Pending) []jobView {

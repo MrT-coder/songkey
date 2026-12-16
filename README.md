@@ -117,7 +117,9 @@ so the design avoids work rather than parallelising it:
 - **`yt-dlp` only runs for genuinely new links**, and only to read metadata. It
   is a standalone binary invoked on demand, so no Python runtime stays resident.
 - **The worker does nothing while idle.** It wakes on a timer, sees no pending
-  downloads and goes back to sleep without making a request.
+  downloads and goes back to sleep without making a request. The only idle
+  traffic is one small request to MeTube every five minutes, which can be turned
+  off (`METUBE_WATCH_INTERVAL=0`).
 - **Library scans are incremental and batched.** One scan covers every pending
   download; a full scan is never requested.
 - **No music files are mounted.** songkey speaks only HTTP, so it cannot touch
@@ -220,9 +222,11 @@ a reason, delivered as a notification and visible in `/status`:
 | `received` | accepted, resolving metadata |
 | `queued` | MeTube accepted it and is downloading |
 | `downloaded` | MeTube finished; waiting for Navidrome to index the file |
+| `retrying` | something broke; the reason says what, and it will be tried again |
 | `filed` | in the playlist |
 | `duplicate` | skipped on purpose; the reason names the existing track |
-| `failed` | something broke; the reason says what (MeTube's own error, "never appeared in Navidrome", …) |
+| `failed` | the retries ran out, or the error is final (a private or removed video) |
+| `expanded` | a playlist request whose songs are now jobs of their own |
 
 A link whose video id is already in the library is still rejected instantly,
 since that check costs nothing:
@@ -238,15 +242,60 @@ A playlist link queues everything in it that is missing and answers
 asynchronously (expanding a long playlist can take a while on slow hardware):
 
 ```
-PLAYLIST: Un Verano Sin Ti
+Un Verano Sin Ti
 23 songs found
-
 downloading: 5
 already had: 18
+Job 7be210
 ```
+
+When the last of its songs has an outcome, a second notification says whether the
+album is complete and, if not, which songs are missing and why. Every song is
+written down before the first is handed to MeTube, so a playlist interrupted by a
+power cut continues after the restart.
 
 A link that names both a video and a playlist — a song shared while a playlist
 happened to be open — is treated as that single song.
+
+## When a download fails
+
+**It is retried.** After 10 minutes, 1 hour, 6 hours and 24 hours by default
+(`RETRY_DELAYS`). Many YouTube errors go away by themselves. If one keeps coming
+back, the MeTube image is usually out of date: the failure says so when the error
+points that way.
+
+**It is detected even if MeTube says nothing.** A download that MeTube no longer
+lists and that is not in the library after ten checks counts as lost, and is
+requested again. This happens when MeTube is killed with songs in its queue.
+
+**It is recorded.** Each step of each song is appended to
+`./data/catalog.events.jsonl` with its time, the stage and the original error, and
+is never trimmed. `/status?job=<id>` shows the history of one job:
+
+```
+HISTORY
+  2026-12-10 22:29:02  received   request
+  2026-12-10 22:29:07  queued     metube_download
+  2026-12-10 22:30:11  retrying   metube_download: MeTube: Error solving 2 challenge requests…
+  2026-12-10 22:40:15  received   metube_download: MeTube: Error solving 2 challenge requests…
+  2026-12-10 22:40:21  queued     metube_download
+  2026-12-10 22:41:11  downloaded navidrome
+  2026-12-10 22:42:11  filed      playlist
+```
+
+The stage is one of `request`, `metadata`, `metube_handoff`, `metube_download`,
+`navidrome` or `playlist`.
+
+**What never arrived is listed** in `/failed`, with its reason. `/retry?job=<id>`
+starts one again and `/retry?all=1` all of them.
+
+Downloads started on MeTube's own page are watched too: one that is still in its
+queue, or failed, becomes a songkey job. songkey can only know about those while
+MeTube still lists them, so one that fails and is cleared within five minutes goes
+unseen. Downloads in a format other than `METUBE_FORMAT` are left alone.
+
+A song counts as `filed` only when Navidrome has the file MeTube reported, or a
+song with the same artist, title and duration.
 
 ## Keeping the playlist in sync
 
@@ -274,7 +323,7 @@ a public hostname (a Cloudflare Tunnel, for instance):
   client is identified by `CF-Connecting-IP` when present, otherwise
   `X-Forwarded-For`, otherwise the socket address.
 - Publish only what the phone needs. In Cloudflare, allow just `/add` and
-  `/health` and leave `/status` and `/reindex` reachable from the LAN only.
+  `/health` and leave the other endpoints reachable from the LAN only.
 
 ## Endpoints
 
@@ -283,12 +332,14 @@ a public hostname (a Cloudflare Tunnel, for instance):
 | `GET/POST /add?url=…` | check, enqueue and file. `&force=1` overrides a duplicate verdict |
 | `POST /reindex` | rebuild the catalog from the playlist |
 | `GET /status` | jobs in progress and the 20 most recent finished ones, each with its state and reason |
-| `GET /status?job=<id>` | everything known about one job (by job id or YouTube video id) |
+| `GET /status?job=<id>` | everything known about one job (by job id or YouTube video id), with its history; for a playlist, also its songs |
+| `GET /failed` | every song that was requested and never arrived, with where and why |
+| `GET/POST /retry?job=<id>` | try a failed job again, or bring a scheduled retry forward. `?all=1` retries everything in `/failed` |
 | `GET /health` | liveness |
 
 ### JSON replies
 
-`/add` and `/status` answer in plain text by default. Add `format=json` (query
+`/add`, `/status`, `/failed` and `/retry` answer in plain text by default. Add `format=json` (query
 parameter, form field or JSON body field) to get the same outcome as data, for
 a player, a dashboard or a script. The HTTP status is the same in both shapes.
 
@@ -299,7 +350,7 @@ a player, a dashboard or a script. The HTTP status is the same in both shapes.
 | `queued` | 202 | `job` |
 | `already_queued` | 200 | `job` (the one already in flight) |
 | `already_have` | 409 | `track` (the song in your library) |
-| `playlist_received` | 202 | `playlist` (`id`, `name`) |
+| `playlist_received` | 202 | `playlist` (`id`, `name`), `job` |
 
 ```json
 {
@@ -320,8 +371,16 @@ a player, a dashboard or a script. The HTTP status is the same in both shapes.
 the outcome will also arrive as a notification; otherwise poll
 `/status?job=<id>&format=json`, which returns `{"job": {...}}`.
 
-A job's `state` is one of `received`, `queued`, `downloaded`, `filed`,
-`failed` or `duplicate`; `reason` explains the last two.
+A job's `state` is one of `received`, `queued`, `downloaded`, `retrying`, `filed`,
+`failed`, `duplicate` or `expanded`. `reason` explains `retrying`, `failed` and
+`duplicate`, and `stage` says where it happened. A `retrying` job also carries
+`retries` and `next_try`. The job of a playlist request has `playlist` and an empty
+`video_id`; its songs point back to it with `batch`. `source` is `metube` for a
+download that was started in MeTube itself.
+
+`/status?job=<id>&format=json` adds `events` (`time`, `state`, `stage`, `detail`)
+and, for a playlist, `songs`. `/failed?format=json` returns `{"failed": [...]}` and
+`/retry?format=json` returns `{"retrying": [...]}`, both lists of jobs.
 
 `/status?format=json` returns:
 
@@ -345,13 +404,16 @@ Errors carry a stable `code` and a human `message`:
 | `missing_url`, `invalid_url`, `channel_not_supported` | 400 |
 | `unauthorized` | 401 |
 | `job_not_found` | 404 |
+| `not_retryable` | 409 |
 | `too_many_attempts` | 429 |
+| `history_unreadable` | 500 |
 
 ## Configuration
 
 See [`env.example`](env.example). Notable variables: `NAVIDROME_URL`,
 `NAVIDROME_USER`, `NAVIDROME_PASS`, `NAVIDROME_PLAYLIST`, `METUBE_URL`,
-`API_TOKEN`, `NTFY_URL` (optional phone notifications), `LISTEN_ADDR`.
+`API_TOKEN`, `NTFY_URL` (optional phone notifications), `LISTEN_ADDR`,
+`RETRY_DELAYS`, `METUBE_WATCH_INTERVAL`.
 
 ## Security notes
 
