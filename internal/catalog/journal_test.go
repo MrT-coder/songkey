@@ -32,7 +32,7 @@ func TestEveryStepOfAJobIsRecorded(t *testing.T) {
 	c.Update(job, func(p *Pending) { p.Attempts++ }) // not a step
 	c.Update(job, func(p *Pending) { p.State, p.Reason = StateRetrying, "HTTP Error 403" })
 	c.Update(job, func(p *Pending) { p.State, p.Reason = StateDownloaded, "" })
-	c.ResolvePending("vid1", "song-1")
+	c.ResolvePending(job, "song-1")
 
 	// Read through a new catalog: the record must not depend on memory, nor on
 	// the catalog having been saved.
@@ -81,8 +81,7 @@ func TestUnresolvedForgetsWhatWasSolved(t *testing.T) {
 		c.AddPending(Pending{VideoID: id, Title: id})
 		c.Finish(id, StateFailed, "boom")
 	}
-	c.AddPending(Pending{VideoID: "filed"})
-	c.ResolvePending("filed", "s1")
+	c.ResolvePending(c.AddPending(Pending{VideoID: "filed"}), "s1")
 	c.AddPending(Pending{VideoID: "active"})
 	c.Add(Track{VideoID: "indexed", Title: "indexed"})
 

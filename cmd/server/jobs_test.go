@@ -352,7 +352,7 @@ func TestAlbumReportsWhatArrivedAndWhatDidNot(t *testing.T) {
 	}
 	w.breaks("vid00000003", "boom")
 	w.pass()
-	if !w.toldAbout("Incomplete: Album", "2 of 3 songs", "missing: Band - Three", "boom") {
+	if !w.toldAbout("Incomplete: Album", "1 of 3 songs added, 1 already had", "missing: Band - Three", "boom") {
 		t.Fatalf("notifications = %q", w.told)
 	}
 
@@ -500,6 +500,98 @@ func TestStatusOfAJobTellsItsStory(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Errorf("status lacks %q:\n%s", want, text)
 		}
+	}
+}
+
+// The wait before a new download must not be cut short by MeTube's old claim that
+// it finished.
+func TestRetryAfterAMissingFileDownloadsAgain(t *testing.T) {
+	w := newWorld(t)
+	job := w.cat.AddPending(queued("vid00000001", "Song"))
+	w.finish("vid00000001", "Song.mp3")
+	w.pass()
+	w.cat.Update(job, func(p *catalog.Pending) { p.Attempts = maxPendingAttempts })
+	w.pass()
+	w.pass()
+	if j := w.job("vid00000001"); j.State != catalog.StateRetrying || j.Stage != catalog.StageLibrary {
+		t.Fatalf("job = %+v, want it waiting for its retry", j)
+	}
+	w.due("vid00000001")
+	w.pass()
+	w.until("a new download", func() bool { return w.job("vid00000001").State == catalog.StateQueued })
+	if len(w.added) != 1 {
+		t.Fatalf("MeTube received %v", w.added)
+	}
+}
+
+func TestForcedDownloadIsNotSatisfiedByTheOldCopy(t *testing.T) {
+	old := navidrome.Song{ID: "old", Artist: "Band", Title: "Song", Duration: 200, Path: "Band/Song.mp3"}
+	setup := func(t *testing.T) (*world, catalog.Pending) {
+		w := newWorld(t)
+		w.cat.Add(catalog.Track{SongID: "old", VideoID: "vid00000001", Artist: "Band", Title: "Song", Duration: 200})
+		w.library = []navidrome.Song{old}
+		job := queued("vid00000001", "Song")
+		job.Duration, job.Force = 200, true
+		return w, job
+	}
+
+	t.Run("MeTube wrote another file", func(t *testing.T) {
+		w, job := setup(t)
+		w.cat.AddPending(job)
+		w.finish("vid00000001", "Song (new rip).mp3")
+		w.pass()
+		if j := w.job("vid00000001"); j.State != catalog.StateDownloaded {
+			t.Fatalf("job = %+v, want it waiting for the new file", j)
+		}
+		w.library = append(w.library, navidrome.Song{ID: "new", Path: "Song (new rip).mp3"})
+		w.pass()
+		if j := w.job("vid00000001"); j.State != catalog.StateFiled || w.playlist[0].ID != "new" {
+			t.Fatalf("job = %+v, playlist = %v", j, w.playlist)
+		}
+	})
+	t.Run("never handed to MeTube", func(t *testing.T) {
+		w, job := setup(t)
+		job.State, job.Stage, job.Submitted = catalog.StateRetrying, catalog.StageMetadata, time.Time{}
+		job.NextTry = time.Now().Add(time.Hour)
+		w.cat.AddPending(job)
+		w.finish("vid00000001", "Song.mp3") // left over from the first download
+		w.pass()
+		if j := w.job("vid00000001"); j.State != catalog.StateRetrying {
+			t.Fatalf("job = %+v, want it still waiting for its retry", j)
+		}
+	})
+}
+
+func TestFilingAnOldRequestLeavesTheNewOneAlone(t *testing.T) {
+	w := newWorld(t)
+	old := w.cat.AddPending(queued("vid00000001", "Song"))
+	fresh := w.cat.AddPending(queued("vid00000001", "Song"))
+	if err := w.file(context.Background(), []catalog.Pending{old}, map[string]string{"vid00000001": "s1"}); err != nil {
+		t.Fatal(err)
+	}
+	if j, ok := w.cat.Active("vid00000001"); !ok || j.ID != fresh.ID || j.State != catalog.StateQueued {
+		t.Fatalf("new request = %+v, %v; want it untouched", j, ok)
+	}
+}
+
+func TestRetryWithoutAJobStartsNothing(t *testing.T) {
+	w := newWorld(t)
+	path := filepath.Join(t.TempDir(), "catalog.json")
+	// Records from before jobs had ids.
+	old := `{"tracks":[],"pending":{},"history":[{"videoId":"vid00000001","title":"Song","state":"failed","reason":"x"}]}`
+	if err := os.WriteFile(path, []byte(old), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cat, err := catalog.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.cat = cat
+	if r := do(w.server, w.handleRetry, "/retry"); r.Code != http.StatusNotFound {
+		t.Errorf("status %d, want 404", r.Code)
+	}
+	if n := w.cat.PendingCount(); n != 0 {
+		t.Errorf("%d job(s) started", n)
 	}
 }
 

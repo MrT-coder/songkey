@@ -119,9 +119,10 @@ func (j *journal) write(events []Event) error {
 
 // scan reads every event in order. Unreadable lines are skipped: one damaged
 // record must not hide all the others.
+//
+// It takes no lock: the file only ever grows, and a line still being written is
+// skipped like a damaged one. Reading a long history never holds up the service.
 func (j *journal) scan(fn func(Event)) error {
-	j.mu.Lock()
-	defer j.mu.Unlock()
 	f, err := os.Open(j.path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -252,6 +253,9 @@ func (c *Catalog) fold(keep func(Event) bool, key func(Event) string) ([]Pending
 // LastJob finds the most recent job for a job id or YouTube id anywhere in the
 // record: active, recently finished, or only in the event log.
 func (c *Catalog) LastJob(ref string) (Pending, bool) {
+	if ref == "" {
+		return Pending{}, false
+	}
 	if p, ok := c.FindJob(ref); ok {
 		return p, true
 	}

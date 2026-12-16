@@ -309,9 +309,11 @@ func (s *server) addPlaylist(w http.ResponseWriter, asJSON bool, rawURL string, 
 	} else {
 		log.Printf("preview of playlist %s failed (the reply will not name it): %v", id, err)
 	}
-	msg += "Checking it against your library."
+	msg += "Checking it against your library.\n\n"
 	if s.notifier.Enabled() {
-		msg += "\nYou will get a notification with the result."
+		msg += "You will get a notification when the downloads are queued."
+	} else {
+		msg += "Check /status or the logs to see the result."
 	}
 
 	job, busy := s.cat.Active(playlistKey(id))
@@ -444,7 +446,10 @@ func (s *server) tellBatch(batchID string) {
 		}
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "%d of %d songs in your library", filed+had, len(songs))
+	fmt.Fprintf(&b, "%d of %d songs added", filed, len(songs))
+	if had > 0 {
+		fmt.Fprintf(&b, ", %d already had or requested", had)
+	}
 	for i, p := range failed {
 		if i == 5 {
 			fmt.Fprintf(&b, "\n...and %d more (see /failed)", len(failed)-5)
@@ -521,7 +526,10 @@ func (s *server) filePending(ctx context.Context) error {
 			continue // a goroutine is working on it
 		}
 		entry, known := metube.Entry{}, false
-		if histErr == nil && p.Playlist == "" {
+		// A job that never reached MeTube has no answer there; whatever it lists
+		// belongs to an earlier request.
+		asked := p.State != catalog.StateRetrying || p.Source != "" || !p.Submitted.IsZero()
+		if histErr == nil && p.Playlist == "" && asked {
 			since := time.Time{}
 			if !p.Submitted.IsZero() {
 				since = p.Submitted.Add(-clockSlack)
@@ -534,6 +542,9 @@ func (s *server) filePending(ctx context.Context) error {
 			// Also covers a hand-off that timed out although MeTube took it.
 			s.advance(p, catalog.StateQueued, catalog.StageDownload, "")
 			continue
+		case p.State == catalog.StateRetrying && p.Stage == catalog.StageLibrary:
+			// MeTube says it finished, but the file never appeared. Only a new
+			// download helps, so its old answer is ignored until the retry is due.
 		case known && entry.Where == metube.Finished:
 			p = s.advance(p, catalog.StateDownloaded, catalog.StageLibrary, entry.Filename)
 		case known && p.State != catalog.StateRetrying:
@@ -674,7 +685,9 @@ func (s *server) file(ctx context.Context, jobs []catalog.Pending, songIDs map[s
 		}
 	}
 	for _, p := range jobs {
-		s.cat.ResolvePending(p.VideoID, songIDs[p.VideoID])
+		if !s.cat.ResolvePending(p, songIDs[p.VideoID]) {
+			continue // requested again meanwhile; the new job runs its own course
+		}
 		log.Printf("job %s filed %s into %s", p.ID, displayName(p), s.cfg.playlistName)
 		if p.Batch == "" {
 			s.filedSinceIdle++
@@ -728,6 +741,17 @@ func (s *server) libraryLister(ctx context.Context) func() ([]navidrome.Song, er
 // The one exception is an identical artist, title and duration, because Navidrome
 // builds the path it reports from the tags unless told to report the real one.
 func (s *server) locate(ctx context.Context, p catalog.Pending, library func() ([]navidrome.Song, error)) (string, bool, error) {
+	// A forced download repeats a song the library may already hold. Only its own
+	// file, or a song not seen before, shows that the new copy arrived.
+	var before map[string]struct{}
+	if p.Force {
+		before = s.cat.SongIDs()
+	}
+	matches := func(song navidrome.Song) bool {
+		_, old := before[song.ID]
+		return !old && p.Matches(song.Artist, song.Title, song.Duration)
+	}
+
 	if p.Filename != "" {
 		songs, err := library()
 		if err != nil {
@@ -738,8 +762,7 @@ func (s *server) locate(ctx context.Context, p catalog.Pending, library func() (
 		}
 		want := catalog.Key(p.Artist, p.Title)
 		for _, song := range songs {
-			if p.Duration > 0 && song.Duration > 0 && catalog.Key(song.Artist, song.Title) == want &&
-				p.Matches(song.Artist, song.Title, song.Duration) {
+			if p.Duration > 0 && song.Duration > 0 && catalog.Key(song.Artist, song.Title) == want && matches(song) {
 				return song.ID, true, nil
 			}
 		}
@@ -759,7 +782,7 @@ func (s *server) locate(ctx context.Context, p catalog.Pending, library func() (
 			return "", false, fmt.Errorf("searching for %q: %w", query, err)
 		}
 		for _, song := range songs {
-			if p.Matches(song.Artist, song.Title, song.Duration) {
+			if matches(song) {
 				return song.ID, true, nil
 			}
 		}

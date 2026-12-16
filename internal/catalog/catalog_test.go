@@ -103,7 +103,7 @@ func TestMatchesRecognisesFiledDownload(t *testing.T) {
 		t.Fatal("the same song with different accents was not recognised")
 	}
 
-	c.ResolvePending(job.VideoID, "song-42")
+	c.ResolvePending(job, "song-42")
 	if c.PendingCount() != 0 {
 		t.Error("resolving must clear the pending entry")
 	}

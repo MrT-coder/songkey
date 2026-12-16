@@ -516,6 +516,9 @@ func (c *Catalog) History(limit int) []Pending {
 // FindJob looks a job up by its id or by its YouTube id, preferring active
 // jobs and then the most recent finished one.
 func (c *Catalog) FindJob(ref string) (Pending, bool) {
+	if ref == "" {
+		return Pending{}, false // old records without an id would match
+	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	for _, p := range c.pending {
@@ -552,14 +555,16 @@ func (c *Catalog) PendingCount() int {
 }
 
 // ResolvePending marks a download as filed and promotes it into the index.
-func (c *Catalog) ResolvePending(videoID, songID string) {
+// Like Update, it reports false and changes nothing when the video has been
+// requested again meanwhile.
+func (c *Catalog) ResolvePending(job Pending, songID string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	p, ok := c.pending[videoID]
-	if !ok {
-		return
+	p, ok := c.pending[job.VideoID]
+	if !ok || p.ID != job.ID {
+		return false
 	}
-	delete(c.pending, videoID)
+	delete(c.pending, job.VideoID)
 	c.insert(&Track{
 		VideoID:  p.VideoID,
 		SongID:   songID,
@@ -570,6 +575,7 @@ func (c *Catalog) ResolvePending(videoID, songID string) {
 	p.State, p.Stage, p.Reason, p.Updated = StateFiled, StagePlaylist, "", time.Now()
 	c.remember(p)
 	c.journal.append(eventOf(p))
+	return true
 }
 
 // FindPendingDuplicate looks for an active job that is the same recording as the
