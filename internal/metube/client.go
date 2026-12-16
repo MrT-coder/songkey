@@ -63,6 +63,11 @@ type Entry struct {
 	Where    Where
 	Message  string
 	Filename string
+	Title    string
+	Folder   string
+	Format   string
+	// Added is when MeTube received the request; zero when it does not say.
+	Added time.Time
 }
 
 // History is a snapshot of MeTube's queue and completed list.
@@ -75,6 +80,20 @@ type historyItem struct {
 	Msg      string `json:"msg"`
 	Error    string `json:"error"`
 	Filename string `json:"filename"`
+	Title    string `json:"title"`
+	Folder   string `json:"folder"`
+	Format   string `json:"format"`
+	// Nanoseconds since the epoch.
+	Timestamp json.Number `json:"timestamp"`
+}
+
+func (it historyItem) entry(where Where) Entry {
+	e := Entry{URL: it.URL, Where: where, Filename: it.Filename, Title: it.Title,
+		Folder: it.Folder, Format: it.Format}
+	if ns, err := it.Timestamp.Float64(); err == nil && ns > 1e15 {
+		e.Added = time.Unix(0, int64(ns))
+	}
+	return e
 }
 
 type historyResponse struct {
@@ -106,13 +125,13 @@ func (c *Client) History(ctx context.Context) (History, error) {
 
 	var out History
 	for _, it := range raw.Queue {
-		out = append(out, Entry{URL: it.URL, Where: InQueue})
+		out = append(out, it.entry(InQueue))
 	}
 	for _, it := range raw.Pending {
-		out = append(out, Entry{URL: it.URL, Where: InQueue})
+		out = append(out, it.entry(InQueue))
 	}
 	for _, it := range raw.Done {
-		e := Entry{URL: it.URL, Filename: it.Filename, Where: Finished}
+		e := it.entry(Finished)
 		if it.Status == "error" {
 			e.Where = Errored
 			e.Message = it.Msg
@@ -129,16 +148,26 @@ func (c *Client) History(ctx context.Context) (History, error) {
 }
 
 // Find returns what MeTube knows about a YouTube video. When several entries
-// exist — a failure followed by a successful retry, say — a finished one wins,
-// then one still in progress, then the failure.
+// exist, one in progress wins, because it is the answer still to come; then a
+// finished one, then a failure.
 func (h History) Find(videoID string) (Entry, bool) {
+	return h.FindSince(videoID, time.Time{})
+}
+
+// FindSince is Find without the finished and failed entries MeTube received
+// before since. MeTube keeps old results listed, and the result of an earlier
+// request must not be taken for the answer to a new one.
+func (h History) FindSince(videoID string, since time.Time) (Entry, bool) {
 	var best Entry
 	rank := 0
 	for _, e := range h {
 		if !strings.Contains(e.URL, videoID) {
 			continue
 		}
-		r := map[Where]int{Errored: 1, InQueue: 2, Finished: 3}[e.Where]
+		if e.Where != InQueue && !e.Added.IsZero() && e.Added.Before(since) {
+			continue
+		}
+		r := map[Where]int{Errored: 1, Finished: 2, InQueue: 3}[e.Where]
 		if r >= rank {
 			best, rank = e, r
 		}
@@ -146,14 +175,22 @@ func (h History) Find(videoID string) (Entry, bool) {
 	return best, rank > 0
 }
 
+// Format is the audio format this client asks for.
+func (c *Client) Format() string { return c.format }
+
 // Add enqueues a URL for download. It returns an error when MeTube rejects the
 // request, so the caller never records a pending download that never started.
 func (c *Client) Add(ctx context.Context, rawURL string) error {
+	return c.AddTo(ctx, rawURL, c.folder)
+}
+
+// AddTo is Add with a destination subfolder other than the configured one.
+func (c *Client) AddTo(ctx context.Context, rawURL, folder string) error {
 	body, err := json.Marshal(addRequest{
 		URL:       rawURL,
 		Quality:   c.quality,
 		Format:    c.format,
-		Folder:    c.folder,
+		Folder:    folder,
 		AutoStart: true,
 	})
 	if err != nil {

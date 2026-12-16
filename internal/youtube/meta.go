@@ -59,6 +59,8 @@ func ExtractPlaylistID(rawURL string) (string, bool) {
 type Playlist struct {
 	Title   string
 	Entries []Meta
+	// Unavailable counts entries YouTube lists without an id: deleted or private.
+	Unavailable int
 }
 
 // Meta is the subset of yt-dlp's output this service uses.
@@ -210,7 +212,8 @@ func (p *Prober) ProbePlaylist(ctx context.Context, rawURL string, limit int) (P
 	pl := Playlist{Title: raw.Title}
 	for _, e := range raw.Entries {
 		if e.ID == "" {
-			continue // Deleted or private entries carry no id.
+			pl.Unavailable++ // Deleted or private entries carry no id.
+			continue
 		}
 		pl.Entries = append(pl.Entries, Meta{
 			ID:       e.ID,

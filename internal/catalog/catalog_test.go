@@ -89,27 +89,47 @@ func TestFindByVideoIsExact(t *testing.T) {
 	}
 }
 
-// TestMatchPendingFindsFiledDownload covers the worker path that moves a
+// TestMatchesRecognisesFiledDownload covers the worker path that moves a
 // finished download into the playlist.
-func TestMatchPendingFindsFiledDownload(t *testing.T) {
+func TestMatchesRecognisesFiledDownload(t *testing.T) {
 	c, err := Load(t.TempDir() + "/catalog.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.AddPending(Pending{VideoID: "Cr8K88UcO0s", Title: "Tití Me Preguntó", Artist: "Bad Bunny", Duration: 243})
+	job := c.AddPending(Pending{VideoID: "Cr8K88UcO0s", Title: "Tití Me Preguntó", Artist: "Bad Bunny", Duration: 243})
 
 	// Navidrome reports the track from the file's tags, which may differ.
-	id, ok := c.MatchPending("Bad Bunny", "Titi Me Pregunto", 243)
-	if !ok || id != "Cr8K88UcO0s" {
-		t.Fatalf("MatchPending() = (%q, %v), want the pending video id", id, ok)
+	if !job.Matches("Bad Bunny", "Titi Me Pregunto", 243) {
+		t.Fatal("the same song with different accents was not recognised")
 	}
 
-	c.ResolvePending(id, "song-42")
+	c.ResolvePending(job, "song-42")
 	if c.PendingCount() != 0 {
 		t.Error("resolving must clear the pending entry")
 	}
 	if _, found := c.FindByVideo("Cr8K88UcO0s"); !found {
 		t.Error("a resolved download must enter the index so it is never downloaded twice")
+	}
+}
+
+// Two songs of one artist share most of their words. With a three-word artist
+// and one-word titles the overlap is 0.6, which used to be enough to file one as
+// the other, or to skip it as already on its way.
+func TestSongsOfOneArtistAreNotConfused(t *testing.T) {
+	c, err := Load(t.TempDir() + "/catalog.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := c.AddPending(Pending{VideoID: "v1", Title: "Uno", Artist: "Los Tres Amigos", Duration: 200})
+
+	if job.Matches("Los Tres Amigos", "Dos", 201) {
+		t.Error("Matches() took another song of the same artist")
+	}
+	if p, dup := c.FindPendingDuplicate("Los Tres Amigos", "Dos", 201); dup {
+		t.Errorf("FindPendingDuplicate() = %+v, want no match", p)
+	}
+	if p, dup := c.FindPendingDuplicate("Los Tres Amigos - Topic", "Uno (Audio Oficial)", 201); !dup || p.VideoID != "v1" {
+		t.Errorf("FindPendingDuplicate() = %+v, %v; want the same song recognised", p, dup)
 	}
 }
 

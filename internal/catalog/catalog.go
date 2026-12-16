@@ -49,17 +49,22 @@ const (
 	StateQueued JobState = "queued"
 	// StateDownloaded: MeTube finished; waiting for Navidrome to index the file.
 	StateDownloaded JobState = "downloaded"
+	// StateRetrying: something broke and the job waits for its next attempt.
+	// Reason holds the last error and NextTry the moment it is tried again.
+	StateRetrying JobState = "retrying"
 	// StateFiled: terminal — the song is in the playlist.
 	StateFiled JobState = "filed"
 	// StateFailed: terminal — something broke; Reason says what.
 	StateFailed JobState = "failed"
 	// StateDuplicate: terminal — skipped on purpose; Reason says why.
 	StateDuplicate JobState = "duplicate"
+	// StateExpanded: terminal — a playlist request whose songs became jobs.
+	StateExpanded JobState = "expanded"
 )
 
 // Terminal reports whether the state is final.
 func (s JobState) Terminal() bool {
-	return s == StateFiled || s == StateFailed || s == StateDuplicate
+	return s == StateFiled || s == StateFailed || s == StateDuplicate || s == StateExpanded
 }
 
 // maxHistory bounds how many finished jobs are remembered.
@@ -81,6 +86,25 @@ type Pending struct {
 
 	State  JobState `json:"state,omitempty"`
 	Reason string   `json:"reason,omitempty"`
+	// Stage is where the job was when it last changed state.
+	Stage Stage `json:"stage,omitempty"`
+	// Retries counts the automatic attempts used; NextTry is when a retrying
+	// job is due.
+	Retries int       `json:"retries,omitempty"`
+	NextTry time.Time `json:"nextTry"`
+	// Submitted is when MeTube was last asked for it, which tells a fresh answer
+	// from one left over from an earlier request for the same video.
+	Submitted time.Time `json:"submitted"`
+	// Playlist is the playlist id when the job is a request for a whole one.
+	Playlist string `json:"playlist,omitempty"`
+	// Batch is the id of the playlist job this song came with.
+	Batch     string `json:"batch,omitempty"`
+	BatchName string `json:"batchName,omitempty"`
+	// Source is SourceMeTube for a download songkey found in MeTube without
+	// having asked for it, and empty otherwise.
+	Source string `json:"source,omitempty"`
+	// Folder is the MeTube subfolder to keep when retrying such a download.
+	Folder string `json:"folder,omitempty"`
 	// Force remembers a force=1 request, so a job resumed after a restart
 	// behaves the way the original request asked.
 	Force bool `json:"force,omitempty"`
@@ -92,6 +116,9 @@ type Pending struct {
 	Created  time.Time `json:"created"`
 	Updated  time.Time `json:"updated"`
 }
+
+// SourceMeTube marks a download requested directly in MeTube.
+const SourceMeTube = "metube"
 
 // NewID returns a short random job handle.
 func NewID() string {
@@ -120,6 +147,7 @@ type Catalog struct {
 	pending map[string]*Pending
 	history []*Pending
 	dirty   bool
+	journal *journal
 }
 
 type snapshot struct {
@@ -136,6 +164,7 @@ func Load(path string) (*Catalog, error) {
 		byVideo: make(map[string]*Track),
 		byKey:   make(map[string][]*Track),
 		pending: make(map[string]*Pending),
+		journal: &journal{path: journalPath(path)},
 	}
 
 	data, err := os.ReadFile(path)
@@ -192,10 +221,40 @@ func (c *Catalog) Save() error {
 		return err
 	}
 	tmp := c.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	if err := writeSynced(tmp, data); err != nil {
+		c.markDirty()
 		return err
 	}
-	return os.Rename(tmp, c.path)
+	if err := os.Rename(tmp, c.path); err != nil {
+		c.markDirty()
+		return err
+	}
+	return nil
+}
+
+// markDirty makes the next Save try again after a failed one.
+func (c *Catalog) markDirty() {
+	c.mu.Lock()
+	c.dirty = true
+	c.mu.Unlock()
+}
+
+// writeSynced writes a file and forces it to disk. Renaming a file whose content
+// is still in memory can leave an empty catalog after a power cut.
+func writeSynced(path string, data []byte) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 // insert adds a track to every lookup structure. The caller holds the lock.
@@ -329,36 +388,66 @@ func durationClose(a, b int) bool {
 // AddPending records an active download request and returns it with its
 // defaults filled in (id, state, timestamps).
 func (c *Catalog) AddPending(p Pending) Pending {
+	return c.AddAll([]Pending{p})[0]
+}
+
+// AddAll records several requests with a single write to the event log.
+//
+// A video that is already active is replaced; the job it had ends as a duplicate
+// of the new one, so even a superseded request has an outcome.
+func (c *Catalog) AddAll(jobs []Pending) []Pending {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := time.Now()
-	if p.ID == "" {
-		p.ID = NewID()
+	events := make([]Event, 0, len(jobs))
+	out := make([]Pending, 0, len(jobs))
+	for _, p := range jobs {
+		if p.ID == "" {
+			p.ID = NewID()
+		}
+		if p.State == "" {
+			p.State = StateQueued
+		}
+		if p.Stage == "" {
+			p.Stage = StageRequest
+		}
+		if p.Created.IsZero() {
+			p.Created = now
+		}
+		p.Updated = now
+		if old, ok := c.pending[p.VideoID]; ok && old.ID != p.ID {
+			old.State, old.Reason, old.Updated = StateDuplicate, "replaced by a newer request, job "+p.ID, now
+			c.remember(old)
+			events = append(events, eventOf(old))
+		}
+		c.pending[p.VideoID] = &p
+		events = append(events, eventOf(&p))
+		out = append(out, p)
 	}
-	if p.State == "" {
-		p.State = StateQueued
-	}
-	if p.Created.IsZero() {
-		p.Created = now
-	}
-	p.Updated = now
-	c.pending[p.VideoID] = &p
 	c.dirty = true
-	return p
+	c.journal.append(events...)
+	return out
 }
 
 // Update changes an active job in place. It reports false when the job is no
-// longer active.
-func (c *Catalog) Update(videoID string, fn func(*Pending)) bool {
+// longer active. A change of state or reason is written to the event log.
+//
+// The job must still be the one the caller holds: the same video may have been
+// requested again meanwhile, and work on the old request must not touch the new.
+func (c *Catalog) Update(job Pending, fn func(*Pending)) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	p, ok := c.pending[videoID]
-	if !ok {
+	p, ok := c.pending[job.VideoID]
+	if !ok || p.ID != job.ID {
 		return false
 	}
+	state, reason := p.State, p.Reason
 	fn(p)
 	p.Updated = time.Now()
 	c.dirty = true
+	if p.State != state || p.Reason != reason {
+		c.journal.append(eventOf(p))
+	}
 	return true
 }
 
@@ -384,24 +473,24 @@ func (c *Catalog) Finish(videoID string, state JobState, reason string) (Pending
 	delete(c.pending, videoID)
 	p.State, p.Reason, p.Updated = state, reason, time.Now()
 	c.remember(p)
+	c.journal.append(eventOf(p))
 	return *p, true
 }
 
-// Record stores a request that ended without ever becoming active, such as a
-// duplicate or a link whose metadata could not be read.
-func (c *Catalog) Record(p Pending, state JobState, reason string) Pending {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+// Log writes songs that were skipped to the event log without touching the
+// recent history: re-sharing a long playlist would otherwise push every real
+// failure out of it.
+func (c *Catalog) Log(jobs []Pending) {
 	now := time.Now()
-	if p.ID == "" {
-		p.ID = NewID()
+	events := make([]Event, 0, len(jobs))
+	for _, p := range jobs {
+		if p.ID == "" {
+			p.ID = NewID()
+		}
+		p.Updated = now
+		events = append(events, eventOf(&p))
 	}
-	if p.Created.IsZero() {
-		p.Created = now
-	}
-	p.State, p.Reason, p.Updated = state, reason, now
-	c.remember(&p)
-	return p
+	c.journal.append(events...)
 }
 
 // remember appends to the bounded history. The caller holds the lock.
@@ -427,6 +516,9 @@ func (c *Catalog) History(limit int) []Pending {
 // FindJob looks a job up by its id or by its YouTube id, preferring active
 // jobs and then the most recent finished one.
 func (c *Catalog) FindJob(ref string) (Pending, bool) {
+	if ref == "" {
+		return Pending{}, false // old records without an id would match
+	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	for _, p := range c.pending {
@@ -463,14 +555,16 @@ func (c *Catalog) PendingCount() int {
 }
 
 // ResolvePending marks a download as filed and promotes it into the index.
-func (c *Catalog) ResolvePending(videoID, songID string) {
+// Like Update, it reports false and changes nothing when the video has been
+// requested again meanwhile.
+func (c *Catalog) ResolvePending(job Pending, songID string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	p, ok := c.pending[videoID]
-	if !ok {
-		return
+	p, ok := c.pending[job.VideoID]
+	if !ok || p.ID != job.ID {
+		return false
 	}
-	delete(c.pending, videoID)
+	delete(c.pending, job.VideoID)
 	c.insert(&Track{
 		VideoID:  p.VideoID,
 		SongID:   songID,
@@ -478,83 +572,55 @@ func (c *Catalog) ResolvePending(videoID, songID string) {
 		Artist:   p.Artist,
 		Duration: p.Duration,
 	})
-	p.State, p.Reason, p.Updated = StateFiled, "", time.Now()
+	p.State, p.Stage, p.Reason, p.Updated = StateFiled, StagePlaylist, "", time.Now()
 	c.remember(p)
+	c.journal.append(eventOf(p))
+	return true
 }
 
-// Unresolve undoes ResolvePending for a job whose playlist update failed: the
-// track leaves the index and the job returns to the active set, so the next
-// worker pass retries it instead of believing it was filed.
-func (c *Catalog) Unresolve(p Pending) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if t, ok := c.byVideo[p.VideoID]; ok {
-		delete(c.byVideo, p.VideoID)
-		for i, x := range c.tracks {
-			if x == t {
-				c.tracks = append(c.tracks[:i], c.tracks[i+1:]...)
-				break
-			}
-		}
-		kept := c.byKey[t.Key][:0]
-		for _, x := range c.byKey[t.Key] {
-			if x != t {
-				kept = append(kept, x)
-			}
-		}
-		if len(kept) == 0 {
-			delete(c.byKey, t.Key)
-		} else {
-			c.byKey[t.Key] = kept
-		}
-	}
-	for i := len(c.history) - 1; i >= 0; i-- {
-		if c.history[i].ID == p.ID && c.history[i].State == StateFiled {
-			c.history = append(c.history[:i], c.history[i+1:]...)
-			break
-		}
-	}
-	restored := p
-	restored.Updated = time.Now()
-	c.pending[p.VideoID] = &restored
-	c.dirty = true
-}
-
-// MatchPending finds the pending download that corresponds to a track that has
-// just appeared in the library, returning its YouTube id.
-//
-// The comparison runs against the same normalized key used for duplicate
-// detection, because the filename Navidrome indexed comes from the very title
-// yt-dlp reported — but tags and cleanup can still shift it slightly.
-func (c *Catalog) MatchPending(artist, title string, duration int) (string, bool) {
+// FindPendingDuplicate looks for an active job that is the same recording as the
+// candidate. Its bar is as high as FindDuplicate's: songs of one artist share
+// most of their words, and a loose match would skip a song nobody has yet.
+func (c *Catalog) FindPendingDuplicate(artist, title string, duration int) (Pending, bool) {
 	key := Key(artist, title)
 	candidate := tokenize(key)
 
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-
-	bestID, bestScore := "", 0.0
-	for id, p := range c.pending {
-		// A request still being resolved has no title yet, so there is nothing
-		// to compare against.
-		if p.State == StateReceived || !durationClose(p.Duration, duration) {
+	for _, p := range c.pending {
+		if p.Title == "" || p.Playlist != "" || !durationClose(p.Duration, duration) {
 			continue
 		}
 		pendingKey := Key(p.Artist, p.Title)
-		if pendingKey == key {
-			return id, true
-		}
-		if score := similarity(candidate, tokenize(pendingKey)); score > bestScore {
-			bestScore, bestID = score, id
+		if pendingKey == key || similarity(candidate, tokenize(pendingKey)) >= similarityFloor {
+			return *p, true
 		}
 	}
-	// The pool of pending downloads is tiny, so a looser threshold than the
-	// duplicate check is safe here and tolerates tag rewriting.
-	if bestID != "" && bestScore >= 0.6 {
-		return bestID, true
+	return Pending{}, false
+}
+
+// BatchActive counts the songs of a playlist request that have no outcome yet.
+func (c *Catalog) BatchActive(batchID string) int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	n := 0
+	for _, p := range c.pending {
+		if p.Batch == batchID {
+			n++
+		}
 	}
-	return "", false
+	return n
+}
+
+// Matches reports whether a library song is the one a job asked for, judging by
+// its tags. The artist alone must never be enough: filing the wrong song would
+// report a missing one as delivered.
+func (p Pending) Matches(artist, title string, duration int) bool {
+	if p.Title == "" || !durationClose(p.Duration, duration) {
+		return false
+	}
+	want, got := Key(p.Artist, p.Title), Key(artist, title)
+	return want == got || similarity(tokenize(want), tokenize(got)) >= similarityFloor
 }
 
 // BumpAttempt increments the attempt counter. Once it reaches max the job is
@@ -572,8 +638,9 @@ func (c *Catalog) BumpAttempt(videoID string, max int, reason string) (Pending, 
 	c.dirty = true
 	if p.Attempts >= max {
 		delete(c.pending, videoID)
-		p.State, p.Reason = StateFailed, reason
+		p.State, p.Stage, p.Reason = StateFailed, StageLibrary, reason
 		c.remember(p)
+		c.journal.append(eventOf(p))
 		return *p, true
 	}
 	return *p, false

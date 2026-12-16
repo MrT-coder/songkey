@@ -57,6 +57,8 @@ type config struct {
 	ntfyURL          string
 	workerInterval   time.Duration
 	reconcileEvery   time.Duration
+	watchEvery       time.Duration
+	retryDelays      []time.Duration
 }
 
 func loadConfig() (config, error) {
@@ -77,7 +79,14 @@ func loadConfig() (config, error) {
 		ntfyURL:          os.Getenv("NTFY_URL"),
 		workerInterval:   envDuration("WORKER_INTERVAL", 60*time.Second),
 		reconcileEvery:   envDuration("RECONCILE_INTERVAL", time.Hour),
+		watchEvery:       envDuration("METUBE_WATCH_INTERVAL", 5*time.Minute),
 	}
+
+	delays, err := parseDelays(env("RETRY_DELAYS", "10m,1h,6h,24h"))
+	if err != nil {
+		return c, fmt.Errorf("RETRY_DELAYS: %w", err)
+	}
+	c.retryDelays = delays
 
 	var missing []string
 	if c.navidromeURL == "" {
@@ -123,6 +132,25 @@ func envDuration(key string, fallback time.Duration) time.Duration {
 	return fallback
 }
 
+// parseDelays reads a comma-separated list of waits. "0" means no retries.
+func parseDelays(v string) ([]time.Duration, error) {
+	if strings.TrimSpace(v) == "0" {
+		return nil, nil
+	}
+	var out []time.Duration
+	for _, part := range strings.Split(v, ",") {
+		d, err := time.ParseDuration(strings.TrimSpace(part))
+		if err != nil {
+			return nil, err
+		}
+		if d <= 0 {
+			return nil, fmt.Errorf("%q is not a positive duration", part)
+		}
+		out = append(out, d)
+	}
+	return out, nil
+}
+
 // server holds everything the handlers and the worker share.
 type server struct {
 	cfg      config
@@ -132,7 +160,8 @@ type server struct {
 	probe    *youtube.Prober
 	notifier *notify.Notifier
 
-	// probeSem serializes yt-dlp runs; see processAdd.
+	// probeSem serializes yt-dlp runs, ours and the ones MeTube starts when it is
+	// handed a link; see processAdd.
 	probeSem chan struct{}
 
 	// guard rate-limits wrong tokens; see authorize.
@@ -152,6 +181,10 @@ type server struct {
 	// filedSinceIdle counts tracks filed since the pending queue was last
 	// empty, so one notification can cover a whole batch.
 	filedSinceIdle int
+
+	// batchMu and batchTold keep a playlist summary from being sent twice.
+	batchMu   sync.Mutex
+	batchTold map[string]string
 }
 
 // version is set at build time with -ldflags "-X main.version=v1.2.3".
@@ -218,11 +251,14 @@ func main() {
 	s.resumeReceived()
 	go s.runWorker(ctx)
 	go s.runReconciler(ctx)
+	go s.runWatcher(ctx)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/add", s.handleAdd)
 	mux.HandleFunc("/reindex", s.handleReindex)
 	mux.HandleFunc("/status", s.handleStatus)
+	mux.HandleFunc("/failed", s.handleFailed)
+	mux.HandleFunc("/retry", s.handleRetry)
 	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprintln(w, "ok")
 	})
@@ -512,237 +548,12 @@ func (s *server) handleAdd(w http.ResponseWriter, r *http.Request) {
 	replyQueued(w, asJSON, job, name, err == nil, s.notifier.Enabled())
 }
 
-// processAdd carries a received job through metadata, duplicate check and
-// hand-off to MeTube. It never returns an error: every outcome is written to
-// the job, so nothing can vanish between the phone and MeTube.
-func (s *server) processAdd(job catalog.Pending) {
-	// One probe at a time. Several yt-dlp processes at once would exhaust this
-	// machine's memory, and the shortcut no longer waits on the answer.
-	s.probeSem <- struct{}{}
-	defer func() { <-s.probeSem }()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
-
-	label := job.VideoID
-
-	// Step two: the expensive check, reached only for genuinely new links.
-	meta, err := s.probe.Probe(ctx, job.URL)
-	if err != nil {
-		log.Printf("job %s: probe failed: %v", job.ID, err)
-		s.fail(ctx, job.VideoID, label, "could not read the video metadata: "+err.Error())
-		return
-	}
-	label = fmt.Sprintf("%s - %s", meta.Artist, meta.Title)
-
-	if meta.Degraded {
-		log.Printf("job %s: yt-dlp failed, used the oEmbed fallback: no duration, "+
-			"so the duplicate check matched on title alone", job.ID)
-	}
-
-	s.cat.Update(job.VideoID, func(p *catalog.Pending) {
-		p.Title, p.Artist, p.Duration = meta.Title, meta.Artist, meta.Duration
-	})
-
-	if !job.Force {
-		if match, dup := s.cat.FindDuplicate(meta.Artist, meta.Title, meta.Duration); dup {
-			reason := fmt.Sprintf("probable duplicate of %s - %s (%s)",
-				match.Track.Artist, match.Track.Title, match.Reason)
-			done, _ := s.cat.Finish(job.VideoID, catalog.StateDuplicate, reason)
-			log.Printf("job %s: %s", done.ID, reason)
-			s.save()
-			s.notifier.Send(ctx, "Skipped: "+label,
-				reason+"\n\nSend it again with force=1 to download anyway.\nJob "+done.ID,
-				notify.PriorityDefault, "no_entry_sign")
-			return
-		}
-	}
-
-	// MeTube is sometimes slow to answer right after boot, so one retry is
-	// cheaper than asking the user to resend.
-	var addErr error
-	for attempt := 1; attempt <= 3; attempt++ {
-		if addErr = s.mt.Add(ctx, job.URL); addErr == nil {
-			break
-		}
-		log.Printf("job %s: metube rejected (attempt %d): %v", job.ID, attempt, addErr)
-		select {
-		case <-ctx.Done():
-		case <-time.After(5 * time.Second):
-		}
-	}
-	if addErr != nil {
-		s.fail(ctx, job.VideoID, label, "MeTube rejected the download: "+addErr.Error())
-		return
-	}
-
-	s.cat.Update(job.VideoID, func(p *catalog.Pending) { p.State = catalog.StateQueued })
-	s.save()
-	log.Printf("job %s queued in MeTube: %s (%s)", job.ID, label, job.VideoID)
-}
-
-// fail ends a job as failed and tells the user why.
-func (s *server) fail(ctx context.Context, videoID, label, reason string) {
-	done, ok := s.cat.Finish(videoID, catalog.StateFailed, reason)
-	s.save()
-	id := ""
-	if ok {
-		id = "\nJob " + done.ID
-	}
-	s.notifier.Send(ctx, "Failed: "+label, reason+id, notify.PriorityHigh, "x")
-}
-
 // save persists the catalog, logging instead of failing: a disk hiccup must not
 // take a request down with it.
 func (s *server) save() {
 	if err := s.cat.Save(); err != nil {
 		log.Printf("saving catalog: %v", err)
 	}
-}
-
-// resumeReceived restarts jobs that were accepted but interrupted by a shutdown.
-// The server is powered off every night, so this is a normal path, not an edge.
-func (s *server) resumeReceived() {
-	for _, p := range s.cat.Pending() {
-		if p.State == catalog.StateReceived {
-			log.Printf("job %s: resuming after restart (%s)", p.ID, p.VideoID)
-			go s.processAdd(p)
-		}
-	}
-}
-
-// addPlaylist accepts a playlist and hands the work to the background.
-//
-// Listing a playlist takes around a minute on modest hardware — longer than a
-// phone shortcut will wait — so the reply goes out at once and the result
-// arrives as a notification instead.
-func (s *server) addPlaylist(w http.ResponseWriter, asJSON bool, rawURL string, force bool) {
-	msg := "PLAYLIST RECEIVED\n"
-	var pl playlistView
-	if id, ok := youtube.ExtractPlaylistID(rawURL); ok {
-		pl.ID = id
-		// Same quick, bounded lookup as for a single song, so the reply names it.
-		if name, err := s.probe.Preview(context.Background(), "https://www.youtube.com/playlist?list="+id); err == nil {
-			msg += name + "\n"
-			pl.Name = name
-		} else {
-			log.Printf("preview of playlist %s failed (the reply will not name it): %v", id, err)
-		}
-	}
-	msg += "Checking it against your library."
-	if s.notifier.Enabled() {
-		msg += "\n\nYou will get a notification when the downloads are queued."
-	} else {
-		msg += "\n\nCheck /status or the logs to see the result."
-	}
-	replyAdd(w, asJSON, http.StatusAccepted, msg,
-		addResult{Result: "playlist_received", Playlist: &pl, Notify: s.notifier.Enabled()})
-
-	go s.processPlaylist(rawURL, force)
-}
-
-// processPlaylist queues every track of a playlist that is not already in the
-// library.
-//
-// The expensive part is done once: a single flat listing yields the id, title
-// and duration of every entry, and the duplicate check then runs entirely
-// against the in-memory index. Downloads are handed to MeTube one by one, which
-// has its own queue and paces them — there is no need to throttle here beyond
-// not asking for more entries than the configured ceiling.
-func (s *server) processPlaylist(rawURL string, force bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	defer cancel()
-
-	pl, err := s.probe.ProbePlaylist(ctx, rawURL, s.cfg.maxPlaylistItems)
-	if err != nil {
-		log.Printf("listing playlist %s: %v", rawURL, err)
-		s.notifier.Send(ctx, "Playlist failed",
-			"Could not read the playlist:\n"+err.Error(),
-			notify.PriorityHigh, "warning")
-		return
-	}
-	if len(pl.Entries) == 0 {
-		log.Printf("playlist %s is empty", rawURL)
-		s.notifier.Send(ctx, "Playlist empty",
-			"That playlist has no tracks in it.", notify.PriorityDefault, "warning")
-		return
-	}
-
-	log.Printf("playlist %q: %d entries, checking against %d indexed tracks",
-		pl.Title, len(pl.Entries), s.cat.Size())
-
-	var queued, skipped, failed int
-	var failures []string
-
-	for _, e := range pl.Entries {
-		if !force {
-			if _, found := s.cat.FindByVideo(e.ID); found {
-				skipped++
-				continue
-			}
-			if _, dup := s.cat.FindDuplicate(e.Artist, e.Title, e.Duration); dup {
-				skipped++
-				continue
-			}
-			// Also skip anything queued moments ago, whether earlier in this
-			// same playlist or by a previous request still downloading.
-			if _, pending := s.cat.MatchPending(e.Artist, e.Title, e.Duration); pending {
-				skipped++
-				continue
-			}
-		}
-
-		entry := catalog.Pending{
-			VideoID:  e.ID,
-			URL:      "https://www.youtube.com/watch?v=" + e.ID,
-			Title:    e.Title,
-			Artist:   e.Artist,
-			Duration: e.Duration,
-			Force:    force,
-		}
-		if err := s.mt.Add(ctx, entry.URL); err != nil {
-			log.Printf("metube rejected %s (%s): %v", e.Title, e.ID, err)
-			s.cat.Record(entry, catalog.StateFailed, "MeTube rejected the download: "+err.Error())
-			failures = append(failures, e.Title)
-			failed++
-			continue
-		}
-		entry.State = catalog.StateQueued
-		s.cat.AddPending(entry)
-		queued++
-	}
-
-	if err := s.cat.Save(); err != nil {
-		log.Printf("saving catalog: %v", err)
-	}
-	log.Printf("playlist %q: queued %d, skipped %d, failed %d", pl.Title, queued, skipped, failed)
-
-	var b strings.Builder
-	fmt.Fprintf(&b, "%d songs found\n", len(pl.Entries))
-	fmt.Fprintf(&b, "downloading: %d\n", queued)
-	fmt.Fprintf(&b, "already had: %d", skipped)
-	if failed > 0 {
-		fmt.Fprintf(&b, "\nfailed: %d", failed)
-		for i, t := range failures {
-			if i == 5 {
-				fmt.Fprintf(&b, "\n  ...and %d more (see /status)", len(failures)-5)
-				break
-			}
-			fmt.Fprintf(&b, "\n  - %s", t)
-		}
-	}
-	if len(pl.Entries) == s.cfg.maxPlaylistItems {
-		fmt.Fprintf(&b, "\n\nOnly the first %d entries were read.", s.cfg.maxPlaylistItems)
-	}
-
-	priority, tags := notify.PriorityDefault, "arrow_down"
-	if queued == 0 {
-		tags = "white_check_mark"
-	}
-	if failed > 0 {
-		priority, tags = notify.PriorityHigh, "warning"
-	}
-	s.notifier.Send(ctx, pl.Title, b.String(), priority, tags)
 }
 
 // handleReindex rebuilds the catalog from the playlist.
@@ -771,17 +582,19 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	asJSON := wantsJSON(p)
 
 	if ref := strings.TrimSpace(p["job"]); ref != "" {
-		job, ok := s.cat.FindJob(ref)
+		job, ok := s.cat.LastJob(ref)
 		if !ok {
 			replyError(w, asJSON, http.StatusNotFound, "job_not_found", "no job with that id")
 			return
 		}
+		detail := s.jobDetail(job)
 		if asJSON {
-			writeJSON(w, http.StatusOK, map[string]jobView{"job": viewJob(job)})
+			writeJSON(w, http.StatusOK, map[string]jobDetailView{"job": detail})
 			return
 		}
 		var b strings.Builder
 		writeJob(&b, job, true)
+		writeDetail(&b, detail)
 		reply(w, http.StatusOK, b.String())
 		return
 	}
@@ -824,6 +637,9 @@ func writeJob(b *strings.Builder, j catalog.Pending, long bool) {
 	if j.Reason != "" {
 		fmt.Fprintf(b, "      why: %s\n", j.Reason)
 	}
+	if j.State == catalog.StateRetrying {
+		fmt.Fprintf(b, "      next try: %s (retry %d)\n", j.NextTry.Format(time.RFC3339), j.Retries)
+	}
 	if long {
 		fmt.Fprintf(b, "      video:    %s\n", j.VideoID)
 		if j.Filename != "" {
@@ -858,194 +674,12 @@ func (s *server) runWorker(ctx context.Context) {
 	}
 }
 
-// filePending reconciles every active job with what MeTube and Navidrome say.
-//
-// MeTube answers "did the download work?" and Navidrome answers "is it in the
-// library?". Asking only Navidrome — as this once did — cannot tell a failed
-// download from a slow scan, so failures looked like songs that never arrived.
-func (s *server) filePending(ctx context.Context) error {
-	s.playlistMu.Lock()
-	defer s.playlistMu.Unlock()
-
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	defer cancel()
-
-	// One request covers every job. If MeTube is unreachable the pass still
-	// continues with Navidrome alone; losing the failure signal for a minute is
-	// better than losing the filing.
-	history, err := s.mt.History(ctx)
-	if err != nil {
-		log.Printf("worker: %v", err)
-	}
-
-	for _, p := range s.cat.Pending() {
-		if p.State == catalog.StateReceived {
-			continue // still being resolved by processAdd
-		}
-		if err != nil {
-			continue
-		}
-		entry, known := history.Find(p.VideoID)
-		if !known {
-			continue
-		}
-		switch entry.Where {
-		case metube.Errored:
-			if done, ok := s.cat.Finish(p.VideoID, catalog.StateFailed, "MeTube: "+entry.Message); ok {
-				log.Printf("job %s failed in MeTube: %s", done.ID, entry.Message)
-				s.notifier.Send(ctx, "Failed: "+displayName(done), "MeTube: "+entry.Message+"\nJob "+done.ID,
-					notify.PriorityHigh, "x")
-			}
-		case metube.Finished:
-			s.cat.Update(p.VideoID, func(j *catalog.Pending) {
-				j.State, j.Filename = catalog.StateDownloaded, entry.Filename
-			})
-		}
-	}
-
-	// A scan in progress means the results are not ready yet; wait it out
-	// rather than piling another scan onto a slow machine.
-	scanning, scanErr := s.nd.Scanning(ctx)
-	if scanErr != nil {
-		s.save()
-		return fmt.Errorf("checking scan status: %w", scanErr)
-	}
-	if scanning {
-		s.save()
-		return nil
-	}
-
-	pending := s.cat.Pending()
-	log.Printf("worker: looking for %d pending download(s)", len(pending))
-
-	var toAdd []string
-	var filedNow []catalog.Pending
-	for _, p := range pending {
-		if p.State == catalog.StateReceived {
-			continue
-		}
-		// Still downloading in MeTube: there is nothing to find yet, and a slow
-		// download must not use up the attempts reserved for a missing file.
-		if err == nil {
-			if e, known := history.Find(p.VideoID); known && e.Where == metube.InQueue {
-				continue
-			}
-		}
-
-		songID, found := s.locate(ctx, p)
-		if !found {
-			log.Printf("worker: %s - %s not in the library yet", p.Artist, p.Title)
-			reason := "MeTube no longer lists it and it never appeared in Navidrome"
-			if p.State == catalog.StateDownloaded {
-				reason = "MeTube finished it (" + p.Filename +
-					") but it never appeared in Navidrome — check the folder MeTube writes to and that Navidrome scans it"
-			}
-			if done, dropped := s.cat.BumpAttempt(p.VideoID, maxPendingAttempts, reason); dropped {
-				log.Printf("job %s gave up: %s", done.ID, reason)
-				s.notifier.Send(ctx, "Not found: "+displayName(done), reason+"\nJob "+done.ID,
-					notify.PriorityHigh, "warning")
-			}
-			continue
-		}
-		toAdd = append(toAdd, songID)
-		filedNow = append(filedNow, p)
-		s.cat.ResolvePending(p.VideoID, songID)
-		log.Printf("job %s filed %s - %s into %s", p.ID, p.Artist, p.Title, s.cfg.playlistName)
-	}
-
-	if len(toAdd) > 0 {
-		if err := s.nd.AddToPlaylist(ctx, s.playlistID, toAdd); err != nil {
-			// The tracks are already promoted into the index, so a failure here
-			// would leave songs the service believes are filed but are not. Put
-			// them back so the next pass retries, and say so.
-			for _, p := range filedNow {
-				s.cat.Unresolve(p)
-			}
-			s.save()
-			return fmt.Errorf("adding to playlist: %w", err)
-		}
-		s.filedSinceIdle += len(toAdd)
-	}
-
-	// Downloads still in flight need the library refreshed before the next
-	// pass can see them. One incremental scan covers all of them at once.
-	//
-	// Triggering a scan requires an admin account. Without one the service
-	// still works — it just waits for Navidrome's own scheduled scan instead
-	// of asking for one — so this is reported once and never treated as fatal.
-	inFlight := s.cat.PendingCount()
-	if inFlight > 0 {
-		if err := s.nd.StartScan(ctx); err != nil && !s.scanWarned {
-			s.scanWarned = true
-			log.Printf("cannot trigger library scans (%v). "+
-				"NAVIDROME_USER needs admin rights for that; without it downloads "+
-				"are filed only after Navidrome's own scheduled scan runs.", err)
-		}
-	}
-
-	// Notify once a batch settles: the queue drained, or a pass found nothing
-	// new. Waiting for a full drain alone meant one stuck download silenced
-	// every notification for the songs that did arrive.
-	if s.filedSinceIdle > 0 && (inFlight == 0 || len(toAdd) == 0) {
-		msg := fmt.Sprintf("%d song(s) added to %s.", s.filedSinceIdle, s.cfg.playlistName)
-		if inFlight > 0 {
-			msg += fmt.Sprintf("\n%d more still in progress (see /status).", inFlight)
-		}
-		msg += "\nSync Symfonium to get them."
-		s.notifier.Send(ctx, "Music ready", msg, notify.PriorityDefault, "musical_note")
-		s.filedSinceIdle = 0
-	}
-
-	return s.cat.Save()
-}
-
 // displayName is how a job is named in messages.
 func displayName(j catalog.Pending) string {
 	if j.Artist == "" {
 		return j.Title
 	}
 	return j.Artist + " - " + j.Title
-}
-
-// locate finds the library entry for a finished download.
-//
-// The search runs twice when needed: once with the title as YouTube reported
-// it, and once with the normalized form, because the tags MeTube writes do not
-// always survive intact.
-func (s *server) locate(ctx context.Context, p catalog.Pending) (string, bool) {
-	// MeTube told us the exact file it wrote, which is a far stronger signal than
-	// the YouTube title: channels with localized titles (the file says "Atrapado
-	// y Libre", YouTube's oEmbed says "Trapped and Free") can never be found by
-	// title. The library is listed only for downloads that already finished, and
-	// the pool of those is tiny.
-	if p.Filename != "" {
-		if songs, err := s.nd.AllSongs(ctx, 500); err != nil {
-			log.Printf("listing library for %q: %v", p.Filename, err)
-		} else if id, ok := findByFile(songs, p.Filename); ok {
-			return id, true
-		}
-	}
-
-	queries := []string{p.Title}
-	if normalized := catalog.Normalize(p.Title); normalized != "" && normalized != p.Title {
-		queries = append(queries, normalized)
-	}
-
-	for _, query := range queries {
-		songs, err := s.nd.SearchSongs(ctx, query, 25)
-		if err != nil {
-			log.Printf("searching for %q: %v", query, err)
-			continue
-		}
-		for _, song := range songs {
-			// MatchPending confirms the hit belongs to this download rather
-			// than to some other track with a similar name.
-			if videoID, ok := s.cat.MatchPending(song.Artist, song.Title, song.Duration); ok && videoID == p.VideoID {
-				return song.ID, true
-			}
-		}
-	}
-	return "", false
 }
 
 // findByFile returns the library song whose file is the one MeTube wrote.

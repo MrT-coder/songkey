@@ -73,45 +73,11 @@ func TestFindJobByIDOrVideo(t *testing.T) {
 func TestHistoryIsBoundedAndNewestFirst(t *testing.T) {
 	c, _ := newTestCatalog(t)
 	for i := 0; i < maxHistory+25; i++ {
-		c.Record(Pending{VideoID: "v", Title: string(rune('a' + i%26))}, StateFailed, "r")
+		c.AddPending(Pending{VideoID: "v", Title: string(rune('a' + i%26))})
+		c.Finish("v", StateFailed, "r")
 	}
 	if got := c.History(maxHistory + 100); len(got) != maxHistory {
 		t.Fatalf("history length = %d, want %d", len(got), maxHistory)
-	}
-}
-
-func TestReceivedJobsAreNotMatchedAsPending(t *testing.T) {
-	c, _ := newTestCatalog(t)
-	c.AddPending(Pending{VideoID: "vid1", State: StateReceived})
-	if id, ok := c.MatchPending("", "", 0); ok {
-		t.Fatalf("MatchPending matched a job still being resolved: %q", id)
-	}
-}
-
-func TestUnresolveRestoresJobAndRemovesTrack(t *testing.T) {
-	c, _ := newTestCatalog(t)
-	job := c.AddPending(Pending{VideoID: "vid1", Title: "Song", Artist: "Band", Duration: 200})
-	before := c.Size()
-
-	c.ResolvePending("vid1", "song-1")
-	if c.Size() != before+1 || c.PendingCount() != 0 {
-		t.Fatal("ResolvePending did not promote the track")
-	}
-
-	c.Unresolve(job)
-	if c.Size() != before {
-		t.Fatalf("track still indexed after Unresolve: size=%d", c.Size())
-	}
-	if _, ok := c.FindByVideo("vid1"); ok {
-		t.Fatal("video still found in the index after Unresolve")
-	}
-	if _, ok := c.Active("vid1"); !ok {
-		t.Fatal("job not active again after Unresolve")
-	}
-	for _, h := range c.History(10) {
-		if h.State == StateFiled {
-			t.Fatalf("filed entry left in history: %+v", h)
-		}
 	}
 }
 
@@ -136,7 +102,8 @@ func TestLoadUpgradesOldPendingEntries(t *testing.T) {
 func TestJobsAndHistorySurviveSaveAndLoad(t *testing.T) {
 	c, path := newTestCatalog(t)
 	c.AddPending(Pending{VideoID: "active", Title: "A", State: StateDownloaded, Filename: "a.mp3"})
-	c.Record(Pending{VideoID: "bad", Title: "B"}, StateFailed, "boom")
+	c.AddPending(Pending{VideoID: "bad", Title: "B"})
+	c.Finish("bad", StateFailed, "boom")
 	if err := c.Save(); err != nil {
 		t.Fatal(err)
 	}
