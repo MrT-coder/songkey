@@ -185,7 +185,20 @@ func (c *Catalog) Events(jobID string) ([]Event, error) {
 // in the order they were requested. A song retried by hand counts once, with its
 // latest outcome.
 func (c *Catalog) BatchJobs(batchID string) ([]Pending, error) {
-	return c.fold(func(e Event) bool { return e.Batch == batchID }, func(e Event) string { return e.VideoID })
+	songs, err := c.fold(func(e Event) bool { return e.Batch == batchID }, func(e Event) string { return e.VideoID })
+	if err != nil {
+		return nil, err
+	}
+	// The log leaves out what only matters while a job is active, such as when
+	// its next retry is due.
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for i, song := range songs {
+		if p, ok := c.pending[song.VideoID]; ok && p.ID == song.ID {
+			songs[i] = *p
+		}
+	}
+	return songs, nil
 }
 
 // Unresolved lists the songs whose most recent request failed and that are
