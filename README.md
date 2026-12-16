@@ -135,7 +135,7 @@ directory, so finished downloads show up in the library.
 
 Every release publishes `ghcr.io/mrt-coder/songkey` for `linux/amd64` and
 `linux/arm64` (a Raspberry Pi works), so nothing is compiled on the server.
-Tags: `latest`, `0.2` and `0.2.0`.
+Tags: `latest`, `0.2` and `0.2.1`.
 
 Put [`songkey.yml`](songkey.yml) and your `.env` in one folder:
 

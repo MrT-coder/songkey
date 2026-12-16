@@ -4,10 +4,13 @@
 # Nothing is compiled on the server that runs it: the release workflow builds
 # this image once per architecture and publishes it. To build it yourself:
 #   docker build -t songkey .
+#
+# The base images are the official ones, read through Google's mirror of Docker
+# Hub, whose limit on anonymous pulls breaks builds on shared machines.
 
 # The compiler runs on the build machine's own architecture and cross-compiles,
 # which is much faster than emulating the target.
-FROM --platform=$BUILDPLATFORM golang:1.22-alpine AS build
+FROM --platform=$BUILDPLATFORM mirror.gcr.io/library/golang:1.22-alpine AS build
 
 ARG TARGETOS
 ARG TARGETARCH
@@ -23,7 +26,7 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
 
 # Debian rather than Alpine because the standalone yt-dlp build is linked
 # against glibc and will not run on musl.
-FROM debian:bookworm-slim
+FROM mirror.gcr.io/library/debian:bookworm-slim
 
 ARG TARGETARCH
 
