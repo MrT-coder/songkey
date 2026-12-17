@@ -122,9 +122,8 @@ func (l *Library) readings(title, channel string) []reading {
 		}
 	}
 	add(who, t)
-	if g := l.startOf(who); g != "" {
-		r := out[len(out)-1]
-		out = append(out, reading{artist: g, title: r.title, guess: true})
+	if g, song := l.startOf(who), cleanTitle(t); g != "" && song != "" {
+		out = append(out, reading{artist: g, title: song, guess: true})
 	}
 	return out
 }

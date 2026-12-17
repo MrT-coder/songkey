@@ -103,11 +103,11 @@ func (d *decider) place(artist, albumArtist, album, year string, track, total in
 	t.Artist, _ = d.lib.artist(artist)
 	if have, ok := d.lib.album(who, album); ok {
 		t.AlbumArtist, t.Album = have.artist, have.name
-		if have.year != "" {
-			t.Year = have.year
+		// Every song of an album needs the same year, or the same lack of one.
+		if t.Year = have.year; t.Year == "" {
+			t.Year = id3.NoYear
 		}
-	}
-	if t.Year == "" {
+	} else if t.Year == "" {
 		t.Year = d.song.Tags.Year
 	}
 	if track > 0 {

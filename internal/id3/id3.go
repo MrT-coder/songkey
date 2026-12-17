@@ -20,6 +20,9 @@ type Tags struct {
 	Link                                           string
 }
 
+// NoYear as the Year given to Write removes the date of a file.
+const NoYear = "-"
+
 // TempPattern matches the files Write works on until they are complete.
 const TempPattern = ".songkey-*.tmp"
 
@@ -209,9 +212,11 @@ func (h header) with(t Tags) []byte {
 		for id := range dateFrames {
 			drop[id] = true
 		}
-		if h.version == 4 {
+		switch {
+		case t.Year == NoYear:
+		case h.version == 4:
 			set("TDRC", t.Year)
-		} else {
+		default:
 			set("TYER", t.Year)
 		}
 	}

@@ -235,7 +235,7 @@ func (s *server) retryOrFail(job catalog.Pending, stage catalog.Stage, reason st
 		next := time.Now().Add(s.cfg.retryDelays[current.Retries])
 		s.cat.Update(job, func(p *catalog.Pending) {
 			p.State, p.Stage, p.Reason = catalog.StateRetrying, stage, reason
-			p.NextTry, p.Attempts, p.Filename = next, 0, ""
+			p.NextTry, p.Attempts, p.Filename, p.Tagged = next, 0, "", ""
 			p.Retries++
 			after = *p
 		})
@@ -859,13 +859,15 @@ func (s *server) locate(ctx context.Context, p catalog.Pending, library func() (
 			if _, old := before[song.ID]; !old {
 				return song.ID, true, nil
 			}
-			replaced = song.ID
+			if catalog.FileKey(song.Title+".mp3") == catalog.FileKey(p.Filename) {
+				replaced = song.ID
+			}
 		}
 		if id, ok := findByFile(songs, p.Filename); ok {
 			return id, true, nil
 		}
-		// A forced download may write over the file the library had. After one scan
-		// without a new song, that is what happened.
+		// A forced download writes over the file the library had when both have the
+		// same name, so no new song ever appears. One scan is given to show it.
 		if replaced != "" && p.Attempts > 0 {
 			return replaced, true, nil
 		}

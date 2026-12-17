@@ -168,7 +168,13 @@ func (s *server) tagWith(ctx context.Context, albums tidy.Catalogue, p catalog.P
 	if err != nil {
 		return tags, false, err
 	}
-	if id, ok := youtube.LinkID(have.Link); ok && id != p.VideoID {
+	// The link is the proof that this is the right file, and how the library will
+	// be searched for it once its tags are others.
+	id, ok := youtube.LinkID(have.Link)
+	if !ok {
+		return tags, false, fmt.Errorf("%s does not say which video it comes from", p.Filename)
+	}
+	if id != p.VideoID {
 		return tags, false, fmt.Errorf("%s is the download of another video", p.Filename)
 	}
 	tags, err = tidy.Decide(ctx, albums, known, tidy.Song{
@@ -185,13 +191,18 @@ func (s *server) tagWith(ctx context.Context, albums tidy.Catalogue, p catalog.P
 	if tags.Track != "" {
 		after.Track = tags.Track
 	}
-	if tags.Year != "" {
+	give := tags
+	switch tags.Year {
+	case "":
+	case id3.NoYear:
+		tags.Year, after.Year = "", ""
+	default:
 		after.Year = tags.Year
 	}
 	if after == have {
 		return tags, false, nil
 	}
-	return tags, true, id3.Write(path, tags)
+	return tags, true, id3.Write(path, give)
 }
 
 // musicFile finds the file MeTube reported, never outside the music folder.

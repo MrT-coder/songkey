@@ -178,6 +178,15 @@ func TestRemixAndLiveAreNotTheOriginal(t *testing.T) {
 	}
 }
 
+// An album without a year would be split by a song that has one.
+func TestAlbumWithoutYearStaysWithoutIt(t *testing.T) {
+	lib := NewLibrary([]Entry{{"Álvaro Díaz", "Álvaro Díaz", "SAYONARA", ""}}, nil)
+	got := decide(t, sayonara(), lib, Song{Title: "KAWA", Artist: "Álvaro Díaz", Duration: 150, Tags: id3.Tags{Year: "2025"}})
+	if got.Album != "SAYONARA" || got.Year != id3.NoYear {
+		t.Errorf("got %+v", got)
+	}
+}
+
 func TestUnansweredLookupIsAnError(t *testing.T) {
 	cat := &shelf{err: errors.New("offline")}
 	for _, s := range []Song{{Title: "A - B", Artist: "A"}, {Title: "B", Artist: "A", Album: &catalog.Album{Name: "X", Artist: "A"}}} {
@@ -189,9 +198,9 @@ func TestUnansweredLookupIsAnError(t *testing.T) {
 
 // Nothing a title may hold can stop the worker.
 func TestStrangeTitles(t *testing.T) {
-	lib := NewLibrary([]Entry{{"A", "A", "B", ""}}, nil)
+	lib := NewLibrary([]Entry{{"A", "A", "B", ""}, {"Bad Bunny", "Bad Bunny", "C", ""}}, nil)
 	for _, title := range []string{"", " ", "-", " - ", "|", "()", "(((", "A - ", " - A", "🎵", "ft. x", "1.", "\x00", "\xff\xfe", "a - b - c - d"} {
-		for _, artist := range []string{"", ",", "&", " x ", "A", "[Unknown Artist]"} {
+		for _, artist := range []string{"", ",", "&", " x ", "A", "BadBunnyFan", "[Unknown Artist]"} {
 			_, _ = Decide(context.Background(), sayonara(), lib, Song{Title: title, Artist: artist, Duration: 1})
 		}
 	}

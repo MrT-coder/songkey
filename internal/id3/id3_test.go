@@ -72,6 +72,18 @@ func TestWriteKeepsWhatIsNotGiven(t *testing.T) {
 	}
 }
 
+func TestNoYearRemovesEveryDate(t *testing.T) {
+	h := header{version: 4}
+	path := sample(t, 4, h.text("TALB", "Old"), h.text("TDRC", "2024-05-17"), h.text("TDRL", "2024"))
+	if err := Write(path, Tags{Year: NoYear}); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(path)
+	if got, _ := Read(path); got != (Tags{Album: "Old"}) || bytes.Contains(data, []byte("2024")) {
+		t.Errorf("got %+v", got)
+	}
+}
+
 func TestWriteAddsATagToAFileWithoutOne(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "bare.mp3")
 	if err := os.WriteFile(path, audio, 0o644); err != nil {

@@ -123,6 +123,10 @@ func TestTagProblemsNeverCostTheSong(t *testing.T) {
 			_ = os.WriteFile(filepath.Join(w.cfg.musicDir, "a.mp3"), []byte("hello"), 0o644)
 			w.finish("vid00000001", "a.mp3")
 		}, "not an mp3"},
+		"no link": {func(w *world) {
+			_ = os.WriteFile(filepath.Join(w.cfg.musicDir, "a.mp3"), []byte{0xFF, 0xFB, 1}, 0o644)
+			w.finish("vid00000001", "a.mp3")
+		}, "does not say which video"},
 		"another video": {func(w *world) { w.writes("vid00000002", "a.mp3"); w.done = nil; w.finish("vid00000001", "a.mp3") }, "another video"},
 	} {
 		w := tagging(t, shop{})
@@ -197,7 +201,7 @@ func TestAlbumOf(t *testing.T) {
 // A forced download may replace the very file the library had.
 func TestForcedDownloadOverTheSameFileIsFound(t *testing.T) {
 	w := tagging(t, shop{})
-	w.library = []navidrome.Song{{ID: "s1", Title: "Song", Artist: "Band", Duration: 200, Path: "Band/Real/02 - Song.mp3", Comment: url("vid00000001")}}
+	w.library = []navidrome.Song{{ID: "s1", Title: "Band - Song", Artist: "Band", Duration: 200, Path: "Band/Real/02 - Band - Song.mp3", Comment: url("vid00000001")}}
 	w.cat.Add(catalog.Track{SongID: "s1", VideoID: "vid00000001", Title: "Song", Artist: "Band"})
 	p := song("vid00000001", "Band - Song")
 	p.Force = true
@@ -210,6 +214,42 @@ func TestForcedDownloadOverTheSameFileIsFound(t *testing.T) {
 	w.pass()
 	if j := w.job("vid00000001"); j.State != catalog.StateFiled {
 		t.Fatalf("job = %+v, want it filed", j)
+	}
+}
+
+// Under another name it is another file, and the old song proves nothing.
+func TestForcedDownloadWithAnotherNameWaitsForItsFile(t *testing.T) {
+	w := tagging(t, shop{})
+	w.cfg.musicDir = ""
+	w.library = []navidrome.Song{{ID: "s1", Title: "Song", Artist: "Band", Duration: 200, Path: "Band/Song.mp3", Comment: url("vid00000001")}}
+	w.cat.Add(catalog.Track{SongID: "s1", VideoID: "vid00000001", Title: "Song", Artist: "Band"})
+	p := song("vid00000001", "Song")
+	p.Force = true
+	w.cat.AddPending(p)
+	w.finish("vid00000001", "Song (new rip).mp3")
+	for i := 0; i < 3; i++ {
+		w.pass()
+	}
+	if j := w.job("vid00000001"); j.State != catalog.StateDownloaded || len(w.playlist) != 0 {
+		t.Fatalf("job = %+v, playlist %v; want it still waiting", j, w.playlist)
+	}
+}
+
+func TestRetriedDownloadIsTaggedAgain(t *testing.T) {
+	w := tagging(t, shop{})
+	w.library = []navidrome.Song{{ID: "s0", Title: "x"}}
+	w.cat.AddPending(song("vid00000001", "Band - Song"))
+	w.writes("vid00000001", "a.mp3")
+	w.pass()
+	w.retryOrFail(w.job("vid00000001"), catalog.StageLibrary, "it never appeared")
+	w.due("vid00000001")
+	w.pass()
+	w.until("the retry", func() bool { return w.job("vid00000001").State == catalog.StateQueued })
+	w.done = nil
+	path := w.writes("vid00000001", "a.mp3")
+	w.pass()
+	if got, _ := id3.Read(path); got.Album != "Real" {
+		t.Errorf("tags of the second download = %+v", got)
 	}
 }
 
