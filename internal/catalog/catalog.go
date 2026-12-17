@@ -100,6 +100,11 @@ type Pending struct {
 	// Batch is the id of the playlist job this song came with.
 	Batch     string `json:"batch,omitempty"`
 	BatchName string `json:"batchName,omitempty"`
+	// Album is set when that playlist is an album.
+	Album *Album `json:"album,omitempty"`
+	// Tagged says which tags its file was given, or why it was left alone. It is
+	// empty until that was settled.
+	Tagged string `json:"tagged,omitempty"`
 	// Source is SourceMeTube for a download songkey found in MeTube without
 	// having asked for it, and empty otherwise.
 	Source string `json:"source,omitempty"`
@@ -120,6 +125,15 @@ type Pending struct {
 	Attempts int       `json:"attempts"`
 	Created  time.Time `json:"created"`
 	Updated  time.Time `json:"updated"`
+}
+
+// Album is what a playlist that is an album says about one of its songs.
+type Album struct {
+	Name   string `json:"name"`
+	Artist string `json:"artist"`
+	// Track and Total are 0 when the playlist does not tell.
+	Track int `json:"track,omitempty"`
+	Total int `json:"total,omitempty"`
 }
 
 // SourceMeTube marks a download requested directly in MeTube.
@@ -728,6 +742,26 @@ func strip(s string) string {
 func Normalize(s string) string {
 	s = nonWordPattern.ReplaceAllString(strip(s), " ")
 	return strings.TrimSpace(spacePattern.ReplaceAllString(s, " "))
+}
+
+// Fold makes two spellings of a name comparable without dropping any of its
+// words: case, accents, punctuation and full-width forms stop mattering. A name
+// made only of symbols keeps them.
+func Fold(s string) string {
+	s = strings.Map(func(r rune) rune {
+		switch {
+		case r >= 0xFF01 && r <= 0xFF5E:
+			return r - 0xFEE0
+		case unicode.Is(unicode.Mn, r): // an accent stored apart from its letter
+			return -1
+		}
+		return r
+	}, s)
+	s = strings.ReplaceAll(accents.Replace(strings.ToLower(s)), "&", " and ")
+	if words := strings.TrimSpace(nonWordPattern.ReplaceAllString(s, " ")); words != "" {
+		return spacePattern.ReplaceAllString(words, " ")
+	}
+	return strings.TrimSpace(s)
 }
 
 // FileKey reduces a file name or path to a form that survives the differences

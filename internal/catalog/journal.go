@@ -52,6 +52,7 @@ type Event struct {
 	// Batch is the id of the playlist job this song was requested with.
 	Batch     string `json:"batch,omitempty"`
 	BatchName string `json:"batchName,omitempty"`
+	Album     *Album `json:"album,omitempty"`
 	Playlist  string `json:"playlist,omitempty"`
 	Source    string `json:"source,omitempty"`
 	Folder    string `json:"folder,omitempty"`
@@ -159,7 +160,7 @@ func eventOf(p *Pending) Event {
 		State: p.State, Stage: p.Stage, Detail: p.Reason, File: p.Filename,
 		Seconds: p.Duration, Force: p.Force, URL: p.URL, Playlist: p.Playlist,
 		Batch: p.Batch, BatchName: p.BatchName, Source: p.Source, Folder: p.Folder,
-		Targets: p.Targets,
+		Targets: p.Targets, Album: p.Album,
 	}
 }
 
@@ -170,7 +171,7 @@ func jobOf(e Event) Pending {
 		State: e.State, Stage: e.Stage, Reason: e.Detail, Filename: e.File,
 		Duration: e.Seconds, Force: e.Force, URL: e.URL, Playlist: e.Playlist,
 		Batch: e.Batch, BatchName: e.BatchName, Source: e.Source, Folder: e.Folder, Created: e.Time, Updated: e.Time,
-		Targets: e.Targets,
+		Targets: e.Targets, Album: e.Album,
 	}
 }
 
