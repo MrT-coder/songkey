@@ -40,6 +40,8 @@ type Song struct {
 	Album    string `json:"album"`
 	Duration int    `json:"duration"`
 	Path     string `json:"path"`
+	// Comment is where yt-dlp leaves the link a song was downloaded from.
+	Comment string `json:"comment"`
 }
 
 // Playlist is a playlist summary.

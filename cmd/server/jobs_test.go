@@ -668,3 +668,22 @@ func TestParseDelays(t *testing.T) {
 		}
 	}
 }
+
+// The library can list a song under a tidier name than the one YouTube reports.
+// Once reconciled, its link is still recognised and nothing is downloaded.
+func TestReconcileRecognisesARenamedSongByItsLink(t *testing.T) {
+	w := newWorld(t)
+	const video = "ba_3_Dg_hCw"
+	w.library = []navidrome.Song{{ID: "s1", Title: "Pero Ya No", Artist: "Bad Bunny", Duration: 160, Comment: url(video)}}
+	w.cat.Replace([]catalog.Track{{SongID: "s1", Title: "Pero Ya No", Artist: "Bad Bunny", Duration: 160}})
+
+	if _, ok := w.cat.FindByVideo(video); ok {
+		t.Fatal("the video was already known")
+	}
+	if err := w.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := w.cat.FindByVideo(video); !ok || got.SongID != "s1" {
+		t.Errorf("after reconciling, the video is %+v, %v", got, ok)
+	}
+}

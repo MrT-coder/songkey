@@ -346,6 +346,7 @@ func (s *server) bootstrap(ctx context.Context) error {
 		})
 	}
 	s.cat.Replace(tracks)
+	s.cat.LearnVideos(videosOf(pl.Entry))
 
 	if err := s.cat.Save(); err != nil {
 		return err
@@ -873,6 +874,10 @@ func (s *server) reconcile(ctx context.Context) error {
 		learned++
 	}
 
+	if n := s.cat.LearnVideos(videosOf(songs)); n > 0 {
+		log.Printf("reconcile: learned the video of %d song(s)", n)
+	}
+
 	if len(missing) > 0 {
 		ids := make([]string, 0, len(missing))
 		for _, song := range missing {
@@ -909,6 +914,18 @@ func (s *server) reconcile(ctx context.Context) error {
 
 	s.save()
 	return nil
+}
+
+// videosOf maps song ids to the YouTube video each one was downloaded from, for
+// the songs whose comment is that link.
+func videosOf(songs []navidrome.Song) map[string]string {
+	out := make(map[string]string, len(songs))
+	for _, song := range songs {
+		if id, ok := youtube.LinkID(song.Comment); ok {
+			out[song.ID] = id
+		}
+	}
+	return out
 }
 
 // missingFromPlaylist returns the songs of the library that are not in the

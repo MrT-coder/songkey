@@ -328,6 +328,31 @@ func (c *Catalog) FindByVideo(videoID string) (Track, bool) {
 	return Track{}, false
 }
 
+// LearnVideos records which video each song came from, given by song id, and
+// returns how many it did not know. What is already known is never replaced, and
+// a video two songs claim stays with the first.
+func (c *Catalog) LearnVideos(bySong map[string]string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	learned := 0
+	for _, t := range c.tracks {
+		video := bySong[t.SongID]
+		if t.VideoID != "" || t.SongID == "" || video == "" {
+			continue
+		}
+		if _, taken := c.byVideo[video]; taken {
+			continue
+		}
+		t.VideoID = video
+		c.byVideo[video] = t
+		learned++
+	}
+	if learned > 0 {
+		c.dirty = true
+	}
+	return learned
+}
+
 // durationSlack is how far apart two runtimes may be and still be considered
 // the same recording. YouTube rips routinely differ by a second or two of
 // silence at either end.

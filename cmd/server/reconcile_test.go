@@ -76,3 +76,27 @@ func TestFindByFileMatchesLocalizedDownload(t *testing.T) {
 		})
 	}
 }
+
+func TestVideosOfReadsTheLinkInTheComment(t *testing.T) {
+	const id = "ba_3_Dg_hCw"
+	tests := []struct {
+		name, comment, want string
+	}{
+		{"watch link", "https://www.youtube.com/watch?v=" + id, id},
+		{"music link with more parameters", "https://music.youtube.com/watch?v=" + id + "&list=x", id},
+		{"short link", "https://youtu.be/" + id, id},
+		{"no comment", "", ""},
+		{"eleven ordinary characters", "great_songs", ""},
+		{"text that mentions a link", "see https://youtu.be/" + id, ""},
+		{"another site", "https://example.com/watch?v=" + id, ""},
+		{"a channel", "https://www.youtube.com/@someone", ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := videosOf([]navidrome.Song{{ID: "s", Comment: tc.comment}})["s"]
+			if got != tc.want {
+				t.Fatalf("videosOf(%q) = %q, want %q", tc.comment, got, tc.want)
+			}
+		})
+	}
+}

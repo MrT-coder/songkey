@@ -37,6 +37,20 @@ func ExtractID(rawURL string) (string, bool) {
 	return "", false
 }
 
+// LinkID is ExtractID for text that may hold anything: it only accepts a YouTube
+// link, so an ordinary comment eleven characters long is not taken for an id.
+func LinkID(text string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(text))
+	if err != nil {
+		return "", false
+	}
+	switch strings.TrimPrefix(u.Hostname(), "www.") {
+	case "youtube.com", "music.youtube.com", "m.youtube.com", "youtu.be":
+		return ExtractID(u.String())
+	}
+	return "", false
+}
+
 // playlistPattern matches the playlist id in a YouTube URL.
 var playlistPattern = regexp.MustCompile(`[?&]list=([A-Za-z0-9_-]+)`)
 
