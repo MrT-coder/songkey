@@ -3,6 +3,7 @@ package catalog
 import (
 	"os"
 	"testing"
+	"time"
 )
 
 func states(events []Event) []JobState {
@@ -158,5 +159,22 @@ func TestSkippedSongsAreRecordedWithoutCrowdingTheHistory(t *testing.T) {
 	songs, err := c.BatchJobs("pl1")
 	if err != nil || len(songs) != 2 || songs[1].Reason != "already there" || songs[1].ID == "" {
 		t.Fatalf("BatchJobs() = %+v, %v", songs, err)
+	}
+}
+
+// The event log does not hold the retry schedule, so a song still in progress
+// must be reported from its live job.
+func TestBatchJobsReportTheRetryOfASongInProgress(t *testing.T) {
+	c, _ := newTestCatalog(t)
+	job := c.AddPending(Pending{VideoID: "x", Title: "Song", Batch: "pl1"})
+	next := time.Now().Add(time.Hour)
+	c.Update(job, func(p *Pending) { p.State, p.NextTry, p.Retries = StateRetrying, next, 2 })
+
+	songs, err := c.BatchJobs("pl1")
+	if err != nil || len(songs) != 1 {
+		t.Fatalf("BatchJobs() = %+v, %v", songs, err)
+	}
+	if got := songs[0]; !got.NextTry.Equal(next) || got.Retries != 2 {
+		t.Errorf("next try %v, retries %d; want %v and 2", got.NextTry, got.Retries, next)
 	}
 }
