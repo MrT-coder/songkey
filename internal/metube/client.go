@@ -222,3 +222,39 @@ func (c *Client) AddTo(ctx context.Context, rawURL, folder string) error {
 	}
 	return nil
 }
+
+// Clear takes finished and failed entries off MeTube's completed list. Downloads
+// in progress are never touched.
+//
+// MeTube keys its list by URL, and calls those keys ids. It answers ok for
+// entries it does not have, so only a fresh History tells what was removed.
+//
+// The files stay on disk unless MeTube runs with DELETE_FILE_ON_TRASHCAN=true,
+// which it applies to every removal and does not let a client override.
+func (c *Client) Clear(ctx context.Context, urls []string) error {
+	body, err := json.Marshal(map[string]any{"ids": urls, "where": "done", "delete_files": false})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/delete", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("metube clear: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("metube clear: unexpected status %s", resp.Status)
+	}
+	var out addResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return fmt.Errorf("metube clear: decoding response: %w", err)
+	}
+	if out.Status != "ok" {
+		return fmt.Errorf("metube refused to clear: %s", out.Msg)
+	}
+	return nil
+}

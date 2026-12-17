@@ -267,6 +267,7 @@ func main() {
 	mux.HandleFunc("/failed", s.handleFailed)
 	mux.HandleFunc("/retry", s.handleRetry)
 	mux.HandleFunc("/playlists", s.handlePlaylists)
+	mux.HandleFunc("/metube/clear", s.handleMeTubeClear)
 	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprintln(w, "ok")
 	})
@@ -649,6 +650,8 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			Indexed:  s.cat.Size(),
 			Active:   viewJobs(s.cat.Pending()),
 			Recent:   viewJobs(s.cat.History(20)),
+			Version:  version,
+			Features: features,
 		})
 		return
 	}

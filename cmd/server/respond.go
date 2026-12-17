@@ -156,7 +156,13 @@ type statusResult struct {
 	Indexed  int          `json:"indexed"`
 	Active   []jobView    `json:"active"`
 	Recent   []jobView    `json:"recent"`
+	Version  string       `json:"version"`
+	// Features names the abilities added after the first release, so a client can
+	// offer only what this server does.
+	Features []string `json:"features"`
 }
+
+var features = []string{"target", "metube_clear"}
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")

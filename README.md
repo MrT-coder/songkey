@@ -297,6 +297,17 @@ unseen. Downloads in a format other than `METUBE_FORMAT` are left alone.
 A song counts as `filed` only when Navidrome has the file MeTube reported, or a
 song with the same artist, title and duration.
 
+### Clearing MeTube's list
+
+Clear it with `/metube/clear` rather than in MeTube. songkey reads the outcome of
+each download from that list; when an entry disappears too early, the song is taken
+for lost and downloaded again. `/metube/clear` leaves the entries still in use and
+never cancels a download in progress.
+
+**Check `DELETE_FILE_ON_TRASHCAN` in MeTube first.** When it is `true`, MeTube
+deletes the music file along with the entry, whoever asks for it, and songkey can
+neither see nor override that. It is off by default.
+
 ## Filing into another playlist too
 
 Every song goes into the main playlist. Add `target=<id>` to `/add` and it also
@@ -351,11 +362,12 @@ a public hostname (a Cloudflare Tunnel, for instance):
 | `GET /failed` | every song that was requested and never arrived, with where and why |
 | `GET /playlists` | the Navidrome playlists that can be a `target`, with their ids |
 | `GET/POST /retry?job=<id>` | try a failed job again, or bring a scheduled retry forward. `?all=1` retries everything in `/failed` |
+| `POST /metube/clear?what=finished` | tidy MeTube's completed list: `finished`, `failed` or `all` |
 | `GET /health` | liveness |
 
 ### JSON replies
 
-`/add`, `/status`, `/failed`, `/retry` and `/playlists` answer in plain text by default. Add `format=json` (query
+`/add`, `/status`, `/failed`, `/retry`, `/playlists` and `/metube/clear` answer in plain text by default. Add `format=json` (query
 parameter, form field or JSON body field) to get the same outcome as data, for
 a player, a dashboard or a script. The HTTP status is the same in both shapes.
 
@@ -407,7 +419,8 @@ bringing it has none either: that job, named in `reason`, carries them.
 and, for a playlist, `songs`. `/failed?format=json` returns `{"failed": [...]}` and
 `/retry?format=json` returns `{"retrying": [...]}`, both lists of jobs.
 `/playlists?format=json` returns `{"playlists": [{"id", "name", "song_count",
-"default"}]}`, where `default` marks the main one.
+"default"}]}`, where `default` marks the main one. `/metube/clear?format=json`
+returns `{"cleared": 12, "kept": 1}`; `kept` counts the entries still in use.
 
 `/status?format=json` returns:
 
@@ -416,9 +429,14 @@ and, for a playlist, `songs`. `/failed?format=json` returns `{"failed": [...]}` 
   "playlist": { "id": "…", "name": "songkey" },
   "indexed": 1212,
   "active": [ { "id": "3fa91c", "state": "queued", "...": "..." } ],
-  "recent": [ { "id": "9b02de", "state": "failed", "reason": "…" } ]
+  "recent": [ { "id": "9b02de", "state": "failed", "reason": "…" } ],
+  "version": "v0.3.0",
+  "features": ["target", "metube_clear"]
 }
 ```
+
+`features` tells a client what this server can do. Servers older than v0.3.0 do not
+send it.
 
 Errors carry a stable `code` and a human `message`:
 
@@ -428,14 +446,15 @@ Errors carry a stable `code` and a human `message`:
 
 | `code` | Status |
 |---|---|
-| `missing_url`, `invalid_url`, `channel_not_supported` | 400 |
+| `missing_url`, `invalid_url`, `channel_not_supported`, `invalid_what` | 400 |
 | `unauthorized` | 401 |
 | `target_not_writable` | 403 |
 | `job_not_found`, `target_not_found` | 404 |
+| `method_not_allowed` | 405 |
 | `not_retryable` | 409 |
 | `too_many_attempts` | 429 |
 | `history_unreadable` | 500 |
-| `target_unavailable`, `navidrome_unreachable` | 502 |
+| `target_unavailable`, `navidrome_unreachable`, `metube_unreachable` | 502 |
 
 ## Configuration
 
