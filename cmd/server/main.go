@@ -171,7 +171,14 @@ type server struct {
 	// the same moment, which is how a song would end up in it twice.
 	playlistMu sync.Mutex
 
-	// playlistID is the target playlist, resolved once at startup.
+	// targetMu does the same for the extra playlists a request may name.
+	targetMu sync.Mutex
+
+	// expandMu keeps a target asked for while a playlist is being turned into
+	// jobs from reaching only some of its songs.
+	expandMu sync.Mutex
+
+	// playlistID is the main playlist, resolved once at startup.
 	playlistID string
 
 	// scanWarned keeps the missing-admin-rights notice from repeating on
@@ -259,6 +266,7 @@ func main() {
 	mux.HandleFunc("/status", s.handleStatus)
 	mux.HandleFunc("/failed", s.handleFailed)
 	mux.HandleFunc("/retry", s.handleRetry)
+	mux.HandleFunc("/playlists", s.handlePlaylists)
 	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprintln(w, "ok")
 	})
@@ -470,6 +478,10 @@ func (s *server) handleAdd(w http.ResponseWriter, r *http.Request) {
 	}
 
 	force := p["force"] == "1"
+	targets, ok := s.wantedTarget(w, r, p, asJSON)
+	if !ok {
+		return
+	}
 
 	// Step one: the free check. A link already downloaded is answered here
 	// without touching the network or spawning yt-dlp.
@@ -477,7 +489,7 @@ func (s *server) handleAdd(w http.ResponseWriter, r *http.Request) {
 	// playlist. One shared while a playlist is merely open names both, and is
 	// handled below as the single song it is.
 	if _, isPlaylist := youtube.ExtractPlaylistID(rawURL); isPlaylist {
-		s.addPlaylist(w, asJSON, rawURL, force)
+		s.addPlaylist(w, asJSON, rawURL, force, targets)
 		return
 	}
 
@@ -492,14 +504,7 @@ func (s *server) handleAdd(w http.ResponseWriter, r *http.Request) {
 			"could not read a YouTube video id from that link")
 		return
 	}
-	if existing, found := s.cat.FindByVideo(videoID); found && !force {
-		replyAdd(w, asJSON, http.StatusConflict,
-			fmt.Sprintf("ALREADY HAVE IT\n%s - %s\n\nAdd &force=1 to download anyway.",
-				existing.Artist, existing.Title),
-			addResult{Result: "already_have", Track: &trackView{
-				VideoID: existing.VideoID, Title: existing.Title,
-				Artist: existing.Artist, Duration: existing.Duration,
-			}})
+	if !force && s.answerKnown(w, r, asJSON, videoID, targets) {
 		return
 	}
 
@@ -508,16 +513,6 @@ func (s *server) handleAdd(w http.ResponseWriter, r *http.Request) {
 	// shapes; rebuilding from the id gives yt-dlp and MeTube exactly one form
 	// to deal with.
 	canonicalURL := "https://www.youtube.com/watch?v=" + videoID
-
-	// A request for something already in flight is answered with that job.
-	if active, ok := s.cat.Active(videoID); ok && !force {
-		v := viewJob(active)
-		replyAdd(w, asJSON, http.StatusOK,
-			fmt.Sprintf("ALREADY QUEUED\nJob %s is %s.\nCheck /status?job=%s",
-				active.ID, active.State, active.ID),
-			addResult{Result: "already_queued", Job: &v, Notify: s.notifier.Enabled()})
-		return
-	}
 
 	// Everything past this point is slow — yt-dlp alone can take most of a
 	// minute on this hardware, longer than a phone will wait — so the request is
@@ -539,6 +534,7 @@ func (s *server) handleAdd(w http.ResponseWriter, r *http.Request) {
 		Title:   name,
 		State:   catalog.StateReceived,
 		Force:   force,
+		Targets: targets,
 	})
 	s.save()
 	log.Printf("job %s received: %s (%s)", job.ID, name, videoID)
@@ -546,6 +542,54 @@ func (s *server) handleAdd(w http.ResponseWriter, r *http.Request) {
 	go s.processAdd(job)
 
 	replyQueued(w, asJSON, job, name, err == nil, s.notifier.Enabled())
+}
+
+// answerKnown answers a request for a song that is in the library or on its way,
+// and takes it to the requested targets. It returns false when it is neither.
+func (s *server) answerKnown(w http.ResponseWriter, r *http.Request, asJSON bool, videoID string, targets []catalog.Target) bool {
+	have := func() bool {
+		track, found := s.cat.FindByVideo(videoID)
+		if !found {
+			return false
+		}
+		msg := fmt.Sprintf("ALREADY HAVE IT\n%s - %s\n\n", track.Artist, track.Title)
+		res := addResult{Result: "already_have", Track: &trackView{
+			VideoID: track.VideoID, Title: track.Title,
+			Artist: track.Artist, Duration: track.Duration,
+		}}
+		if len(targets) > 0 {
+			ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+			defer cancel()
+			settled := s.fileExisting(ctx, []existing{{track, targets}}, 1)[0]
+			res.Target = viewTarget(settled, targets)
+			msg += targetLines(settled) + "\n\n"
+		}
+		replyAdd(w, asJSON, http.StatusConflict, msg+"Add &force=1 to download anyway.", res)
+		return true
+	}
+	if have() {
+		return true
+	}
+
+	// A request for something already in flight is answered with that job.
+	active, ok := s.cat.Active(videoID)
+	if !ok {
+		return false
+	}
+	if len(targets) > 0 {
+		if active, ok = s.cat.AddTargets(active, targets); !ok {
+			return have() // it ended this very moment
+		}
+		s.save()
+	}
+	v := viewJob(active)
+	msg := fmt.Sprintf("ALREADY QUEUED\nJob %s is %s.\n", active.ID, active.State)
+	if len(targets) > 0 {
+		msg += targetLines(targets) + "\n"
+	}
+	replyAdd(w, asJSON, http.StatusOK, msg+"Check /status?job="+active.ID,
+		addResult{Result: "already_queued", Job: &v, Target: viewTarget(active.Targets, targets), Notify: s.notifier.Enabled()})
+	return true
 }
 
 // save persists the catalog, logging instead of failing: a disk hiccup must not
@@ -639,6 +683,13 @@ func writeJob(b *strings.Builder, j catalog.Pending, long bool) {
 	}
 	if j.State == catalog.StateRetrying {
 		fmt.Fprintf(b, "      next try: %s (retry %d)\n", j.NextTry.Format(time.RFC3339), j.Retries)
+	}
+	for _, t := range j.Targets {
+		fmt.Fprintf(b, "      also for: %s (%s)", t.Name, t.State)
+		if t.Reason != "" {
+			fmt.Fprintf(b, ": %s", t.Reason)
+		}
+		b.WriteByte('\n')
 	}
 	if long {
 		fmt.Fprintf(b, "      video:    %s\n", j.VideoID)

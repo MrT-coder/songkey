@@ -34,6 +34,10 @@ type world struct {
 	playlist []navidrome.Song
 	addFails bool     // Navidrome refuses to change the playlist
 	told     []string // notifications, "title\nbody"
+
+	others     map[string][]navidrome.Song // playlists besides the main one
+	othersFail map[string]any              // the error Navidrome answers when they change
+	down       bool                        // Navidrome does not answer
 }
 
 func newWorld(t *testing.T) *world {
@@ -68,9 +72,41 @@ func newWorld(t *testing.T) *world {
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		res := map[string]any{"status": "ok"}
+		if w.down {
+			http.Error(rw, "down", http.StatusServiceUnavailable)
+			return
+		}
+		if id := r.URL.Query().Get("id") + r.URL.Query().Get("playlistId"); w.others[id] != nil {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "getPlaylist"):
+				res["playlist"] = map[string]any{"id": id, "entry": w.others[id]}
+			case w.othersFail != nil:
+				res["error"] = w.othersFail
+			default:
+				for _, song := range r.URL.Query()["songIdToAdd"] {
+					w.others[id] = append(w.others[id], navidrome.Song{ID: song})
+				}
+			}
+			_ = json.NewEncoder(rw).Encode(map[string]any{"subsonic-response": res})
+			return
+		}
 		switch strings.TrimPrefix(r.URL.Path, "/rest/") {
 		case "getPlaylist":
 			res["playlist"] = map[string]any{"id": "pl-1", "entry": w.playlist}
+		case "getPlaylists":
+			res["playlists"] = map[string]any{"playlist": []map[string]any{
+				{"id": "pl-1", "name": "songkey", "songCount": 2, "owner": "u"},
+				{"id": "gym", "name": "Gym", "songCount": 1, "owner": "U"},
+				{"id": "smart", "name": "Smart", "owner": "u", "readonly": true},
+				{"id": "theirs", "name": "Theirs", "owner": "other"},
+			}}
+		case "getSong":
+			res["error"] = map[string]any{"code": 70, "message": "data not found"}
+			for _, song := range w.library {
+				if song.ID == r.URL.Query().Get("id") {
+					delete(res, "error")
+				}
+			}
 		case "search3":
 			res["searchResult3"] = map[string]any{"song": w.library}
 		case "updatePlaylist":

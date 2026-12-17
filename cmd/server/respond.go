@@ -47,6 +47,36 @@ type jobView struct {
 	Playlist string `json:"playlist,omitempty"`
 	Batch    string `json:"batch,omitempty"`
 	Source   string `json:"source,omitempty"`
+	// Targets are the playlists asked for besides the main one.
+	Targets []targetView `json:"targets,omitempty"`
+}
+
+// targetView is the public JSON form of an extra playlist.
+type targetView struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// State is one of pending, added, already_there, failed.
+	State  string `json:"state"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// viewTarget finds the playlist a request named among those of the song.
+func viewTarget(list, wanted []catalog.Target) *targetView {
+	for _, t := range list {
+		if len(wanted) > 0 && t.ID == wanted[0].ID {
+			return &targetView{ID: t.ID, Name: t.Name, State: string(t.State), Reason: t.Reason}
+		}
+	}
+	return nil
+}
+
+// libraryPlaylistView is a Navidrome playlist songs can be added to.
+type libraryPlaylistView struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	SongCount int    `json:"song_count"`
+	// Default marks the main playlist, which every song goes into.
+	Default bool `json:"default"`
 }
 
 // eventView is one recorded step of a job.
@@ -79,6 +109,9 @@ func viewJob(j catalog.Pending) jobView {
 	if j.State == catalog.StateRetrying {
 		v.NextTry = &j.NextTry
 	}
+	for _, t := range j.Targets {
+		v.Targets = append(v.Targets, targetView{ID: t.ID, Name: t.Name, State: string(t.State), Reason: t.Reason})
+	}
 	return v
 }
 
@@ -106,6 +139,8 @@ type addResult struct {
 	Job      *jobView      `json:"job,omitempty"`
 	Track    *trackView    `json:"track,omitempty"`
 	Playlist *playlistView `json:"playlist,omitempty"`
+	// Target is the extra playlist this request named, and where it stands.
+	Target *targetView `json:"target,omitempty"`
 	// Notify tells whether the outcome will also arrive as a notification.
 	Notify bool `json:"notify"`
 }
@@ -163,11 +198,14 @@ func replyQueued(w http.ResponseWriter, asJSON bool, job catalog.Pending, name s
 		msg += name + "\n"
 	}
 	msg += fmt.Sprintf("Job %s\n\n", job.ID)
+	if len(job.Targets) > 0 {
+		msg += targetLines(job.Targets) + "\n"
+	}
 	if notify {
 		msg += "You will get a notification with the result."
 	} else {
 		msg += "Check /status?job=" + job.ID + " for the result."
 	}
 	v := viewJob(job)
-	replyAdd(w, asJSON, http.StatusAccepted, msg, addResult{Result: "queued", Job: &v, Notify: notify})
+	replyAdd(w, asJSON, http.StatusAccepted, msg, addResult{Result: "queued", Job: &v, Target: viewTarget(job.Targets, job.Targets), Notify: notify})
 }
