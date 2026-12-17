@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strings"
@@ -161,12 +162,18 @@ func TestSameSongUnderAnotherLinkStillReachesTheTarget(t *testing.T) {
 	w.cat.Add(catalog.Track{VideoID: "vid00000001", SongID: "s1", Title: "One", Artist: "Band", Duration: 100})
 	w.listing(`{"id":"vid00000009","title":"One","uploader":"Band","duration":100}`, "")
 	job := w.cat.AddPending(catalog.Pending{VideoID: "vid00000009", URL: url("vid00000009"), State: catalog.StateReceived, Targets: gym})
+	w.down = true // answering must not wait for Navidrome
 	w.processAdd(job)
+	w.down = false
+	if !w.toldAbout("Skipped", "It will also go into Gym") {
+		t.Errorf("told = %q", w.told)
+	}
+	w.pass()
 	if j := w.job("vid00000009"); j.State != catalog.StateDuplicate || target(t, j).State != catalog.TargetAdded {
 		t.Fatalf("job = %+v", j)
 	}
-	if w.inGym() != "old s1" || len(w.added) != 0 || !w.toldAbout("Skipped", "Added to Gym") {
-		t.Fatalf("gym = %q, downloads = %d, told = %q", w.inGym(), len(w.added), w.told)
+	if w.inGym() != "old s1" || w.inMain() != "" || len(w.added) != 0 {
+		t.Fatalf("gym = %q, main = %q, downloads = %d", w.inGym(), w.inMain(), len(w.added))
 	}
 }
 
@@ -199,8 +206,8 @@ func TestPlaylistPassesItsTargetToEverySong(t *testing.T) {
 	id := body["job"].(map[string]any)["id"].(string)
 	w.until("the downloads", func() bool { w.mu.Lock(); defer w.mu.Unlock(); return len(w.added) == 1 })
 	w.until("the hand-off", func() bool { return w.job("vid00000003").State == catalog.StateQueued })
-	if w.inGym() != "old s1" {
-		t.Fatalf("gym = %q, want the song the library had", w.inGym())
+	if j := w.job("vid00000001"); j.SongID != "s1" || j.Batch != id {
+		t.Fatalf("the song the library has = %+v, want a job for its target", j)
 	}
 
 	w.mu.Lock()
@@ -210,8 +217,11 @@ func TestPlaylistPassesItsTargetToEverySong(t *testing.T) {
 	}
 	w.mu.Unlock()
 	w.pass()
-	if w.inGym() != "old s1 s2 s3" || w.inMain() != "s2 s3" {
+	if w.inGym() != "old s2 s1 s3" || w.inMain() != "s2 s3" {
 		t.Fatalf("gym = %q, main = %q", w.inGym(), w.inMain())
+	}
+	if !w.toldAbout("Complete: Album", "1 of 3 songs added", "2 already had") {
+		t.Errorf("summary missing: %q", w.told)
 	}
 
 	detail := decode(t, do(w.server, w.handleStatus, "/status?format=json&job="+id))["job"].(map[string]any)
@@ -316,4 +326,70 @@ func reloadCatalog(t *testing.T, w *world) {
 		t.Fatal(err)
 	}
 	w.cat = cat
+}
+
+func TestNavidromeTroubleOnlyDelaysASongInTheLibrary(t *testing.T) {
+	w := withGym(t)
+	w.library = []navidrome.Song{{ID: "s1", Title: "One"}}
+	w.cat.Add(catalog.Track{VideoID: "vid00000001", SongID: "s1", Title: "One", Artist: "Band"})
+	link := "url=" + url("vid00000001")
+
+	w.othersFail = map[string]any{"code": 0, "message": "database is locked"}
+	status, body := add(w, "target=gym&"+link)
+	tg, _ := body["target"].(map[string]any)
+	if status != http.StatusConflict || body["result"] != "already_have" || tg["state"] != "pending" || body["job"] == nil {
+		t.Fatalf("%d %v, want it still on its way", status, body)
+	}
+
+	reloadCatalog(t, w)
+	w.othersFail, w.down = nil, true
+	_ = w.filePending(context.Background()) // Navidrome is gone altogether
+	w.down = false
+	w.pass()
+	j := w.job("vid00000001")
+	if j.State != catalog.StateDuplicate || target(t, j).State != catalog.TargetAdded || w.inGym() != "old s1" {
+		t.Fatalf("job = %+v, gym = %q", j, w.inGym())
+	}
+	if w.cat.Size() != 1 || w.inMain() != "" || len(w.added) != 0 {
+		t.Errorf("tracks = %d, main = %q, downloads = %d; the rest must not change", w.cat.Size(), w.inMain(), len(w.added))
+	}
+}
+
+func TestSongInTheLibraryThatNeverReachesItsTargetIsReported(t *testing.T) {
+	for name, gone := range map[string]bool{"refused": false, "song deleted": true} {
+		t.Run(name, func(t *testing.T) {
+			w := withGym(t)
+			if !gone {
+				w.library = []navidrome.Song{{ID: "s1", Title: "One"}}
+			}
+			w.othersFail = map[string]any{"code": 0, "message": "database is locked"}
+			w.cat.AddPending(toTarget(catalog.Pending{VideoID: "vid00000001", Title: "One", Artist: "Band"},
+				catalog.Track{SongID: "s1"}, gym, "already in the library"))
+			for i := 0; i < targetTries; i++ {
+				w.pass()
+			}
+			j := w.job("vid00000001")
+			if j.State != catalog.StateDuplicate || target(t, j).State != catalog.TargetFailed || !w.toldAbout("not added", "One", "Gym") {
+				t.Fatalf("job = %+v, told = %q", j, w.told)
+			}
+		})
+	}
+}
+
+// Every request for a playlist waits while one is expanded, so that must not
+// depend on Navidrome answering.
+func TestExpandingAPlaylistDoesNotWaitForNavidrome(t *testing.T) {
+	w := withGym(t)
+	w.down = true
+	w.listing(album, "")
+	w.cat.Add(catalog.Track{VideoID: "vid00000001", SongID: "s1", Title: "One", Artist: "Band", Duration: 100})
+	job := w.request()
+	w.cat.AddTargets(job, gym)
+	w.processPlaylist(job)
+	if j := w.job(job.ID); j.State != catalog.StateExpanded {
+		t.Fatalf("job = %+v", j)
+	}
+	if n := w.cat.BatchActive(job.ID); n != 3 {
+		t.Errorf("%d songs on their way, want all 3", n)
+	}
 }

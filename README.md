@@ -401,8 +401,10 @@ the outcome will also arrive as a notification; otherwise poll
 
 With `target=<id>`, every reply also has `target`: `id`, `name`, `state` and, when
 it failed, `reason`. Its `state` is `pending`, `added`, `already_there` or
-`failed`. `already_have` settles it at once, and stays a 409 even when the song was
-added to the target. Naming the main playlist is the same as naming none.
+`failed`. `already_have` usually settles it at once, and stays a 409 even when the
+song was added to the target. If Navidrome could not do it right then, it is
+`pending` and the reply also has the `job` that goes on with it; that job ends as
+`duplicate`, because nothing was downloaded. Naming the main playlist is the same as naming none.
 
 A job's `state` is one of `received`, `queued`, `downloaded`, `retrying`, `filed`,
 `failed`, `duplicate` or `expanded`. `reason` explains `retrying`, `failed` and

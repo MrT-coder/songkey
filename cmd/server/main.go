@@ -561,7 +561,24 @@ func (s *server) answerKnown(w http.ResponseWriter, r *http.Request, asJSON bool
 		if len(targets) > 0 {
 			ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 			defer cancel()
-			settled := s.fileExisting(ctx, []existing{{track, targets}}, 1)[0]
+			settled := s.fileNow(ctx, track, targets)
+			if settled[0].State == catalog.TargetPending {
+				// Navidrome could not do it now, so the worker goes on with it.
+				wait := toTarget(catalog.Pending{
+					VideoID: videoID, URL: "https://www.youtube.com/watch?v=" + videoID,
+					Title: track.Title, Artist: track.Artist, Duration: track.Duration,
+				}, track, settled, "already in the library")
+				job, busy := s.cat.Active(videoID)
+				if busy {
+					job, busy = s.cat.AddTargets(job, settled)
+				}
+				if !busy {
+					job = s.cat.AddPending(wait)
+				}
+				s.save()
+				v := viewJob(job)
+				res.Job, res.Notify = &v, s.notifier.Enabled()
+			}
 			res.Target = viewTarget(settled, targets)
 			msg += targetLines(settled) + "\n\n"
 		}

@@ -58,6 +58,7 @@ func (s *server) wantedTarget(w http.ResponseWriter, r *http.Request, p map[stri
 type delivery struct {
 	songID string
 	target catalog.Target
+	hold   bool // not this time: Navidrome could not say whether it has the song
 }
 
 // deliver adds songs to their targets, each playlist in as few requests as
@@ -67,8 +68,8 @@ func (s *server) deliver(ctx context.Context, list []delivery) {
 	groups := make(map[string][]int)
 	var order []string
 	for i, d := range list {
-		if d.target.State != catalog.TargetPending {
-			continue // settled by an earlier try
+		if d.hold || d.target.State != catalog.TargetPending {
+			continue
 		}
 		if _, seen := groups[d.target.ID]; !seen {
 			order = append(order, d.target.ID)
@@ -140,9 +141,13 @@ func (s *server) fileTargets(ctx context.Context, jobs []catalog.Pending, songID
 		if !ok || live.ID != p.ID {
 			continue
 		}
+		start := len(list)
 		for _, t := range live.PendingTargets() {
 			list = append(list, delivery{songID: songIDs[p.VideoID], target: t})
 			owners = append(owners, live)
+		}
+		if live.SongID != "" { // found some time ago, not just now
+			s.checkSong(ctx, list[start:])
 		}
 	}
 	if len(list) == 0 {
@@ -160,6 +165,9 @@ func (s *server) fileTargets(ctx context.Context, jobs []catalog.Pending, songID
 		s.cat.SettleTargets(job, []catalog.Target{t})
 		switch t.State {
 		case catalog.TargetPending:
+			if job.SongID != "" {
+				continue // its reason says why there was no download
+			}
 			s.cat.Update(job, func(p *catalog.Pending) {
 				p.Stage = catalog.StagePlaylist
 				p.Reason = fmt.Sprintf("it is in %s, but could not be added to %s yet: %s", s.cfg.playlistName, t.Name, t.Reason)
@@ -177,71 +185,65 @@ func (s *server) fileTargets(ctx context.Context, jobs []catalog.Pending, songID
 			failed = append(failed[:8], fmt.Sprintf("...and %d more", total-8))
 		}
 		s.notifier.Send(ctx, fmt.Sprintf("%d song(s) not added to the chosen playlist", total),
-			fmt.Sprintf("They are in %s, but Navidrome refused the other playlist: %s\n%s",
+			fmt.Sprintf("%s is not affected. Reason: %s\n%s",
 				s.cfg.playlistName, reason, strings.Join(failed, "\n")),
 			notify.PriorityHigh, "warning")
 	}
 }
 
-// existing is a song the library already has, wanted in some targets.
-type existing struct {
-	track   catalog.Track
-	targets []catalog.Target
+// songGone is why a song that was in the library cannot go into a target.
+const songGone = "it is no longer in the library; send it again with force=1"
+
+// toTarget describes the job that takes a song the library has to its targets.
+// The worker does the rest, with its retries, and a restart does not lose it.
+func toTarget(job catalog.Pending, track catalog.Track, targets []catalog.Target, reason string) catalog.Pending {
+	job.State, job.Stage, job.Reason = catalog.StateDownloaded, catalog.StagePlaylist, reason
+	job.SongID, job.Targets = libraryID(track), targets
+	return job
 }
 
-// fileExisting adds songs that need no download to their targets and returns the
-// outcome of each, in order. No job waits for these, so whatever does not work
-// within the given tries is final.
-func (s *server) fileExisting(ctx context.Context, songs []existing, tries int) [][]catalog.Target {
-	out := make([][]catalog.Target, len(songs))
-	var list []delivery
-	var where [][2]int
-	for i, song := range songs {
-		out[i] = append([]catalog.Target(nil), song.targets...)
-		if len(song.targets) == 0 {
-			continue
-		}
-		problem := ""
-		if song.track.SongID == "" {
-			problem = "songkey does not know which library song it is"
-		} else if err := s.nd.CheckSong(ctx, song.track.SongID); navidrome.Final(err) {
-			problem = "it is no longer in the library; send it again with force=1"
-		} else if err != nil {
-			problem = err.Error()
-		}
-		for j := range out[i] {
-			switch {
-			case out[i][j].State != catalog.TargetPending:
-			case problem != "":
-				out[i][j].State, out[i][j].Reason = catalog.TargetFailed, problem
-			default:
-				list = append(list, delivery{songID: song.track.SongID, target: out[i][j]})
-				where = append(where, [2]int{i, j})
-			}
-		}
+// libraryID is the Navidrome id of a track. An old record may lack it, and then
+// the answer is an id Navidrome does not have, which ends as songGone.
+func libraryID(track catalog.Track) string {
+	if track.SongID == "" {
+		return "unknown"
 	}
+	return track.SongID
+}
 
-	for try := 1; len(list) > 0; try++ {
-		s.deliver(ctx, list)
-		pending := false
-		for _, d := range list {
-			pending = pending || d.target.State == catalog.TargetPending
-		}
-		if !pending || try >= tries || ctx.Err() != nil {
-			break
-		}
-		select {
-		case <-ctx.Done():
-		case <-time.After(2 * time.Second):
-		}
+// fileNow tries once to add a library song to its targets while the request
+// waits, so the reply can usually tell the outcome. What did not work for now
+// stays pending.
+func (s *server) fileNow(ctx context.Context, track catalog.Track, targets []catalog.Target) []catalog.Target {
+	list := make([]delivery, len(targets))
+	for i, t := range targets {
+		list[i] = delivery{songID: libraryID(track), target: t}
 	}
-	for k, d := range list {
-		if d.target.State == catalog.TargetPending {
-			d.target.State = catalog.TargetFailed
-		}
-		out[where[k][0]][where[k][1]] = d.target
+	s.checkSong(ctx, list)
+	s.deliver(ctx, list)
+	out := make([]catalog.Target, len(list))
+	for i, d := range list {
+		out[i] = d.target
 	}
 	return out
+}
+
+// checkSong makes sure the library still has the song of these deliveries.
+func (s *server) checkSong(ctx context.Context, list []delivery) {
+	if len(list) == 0 {
+		return
+	}
+	err := s.nd.CheckSong(ctx, list[0].songID)
+	for i := range list {
+		switch {
+		case navidrome.Final(err):
+			list[i].target.State, list[i].target.Reason = catalog.TargetFailed, songGone
+		case err != nil:
+			list[i].hold = true
+			list[i].target.Tries++
+			list[i].target.Reason = err.Error()
+		}
+	}
 }
 
 // targetLine says in words where a target stands.

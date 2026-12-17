@@ -112,6 +112,9 @@ type Pending struct {
 	Filename string `json:"filename,omitempty"`
 	// Targets are the playlists it goes into besides the main one.
 	Targets []Target `json:"targets,omitempty"`
+	// SongID is set when the library already has the song and the job only takes
+	// it to its targets. Such a job never touches MeTube and ends as a duplicate.
+	SongID string `json:"songId,omitempty"`
 
 	// Attempts counts how many worker passes have looked for this track.
 	Attempts int       `json:"attempts"`
@@ -569,14 +572,19 @@ func (c *Catalog) ResolvePending(job Pending, songID string) bool {
 		return false
 	}
 	delete(c.pending, job.VideoID)
-	c.insert(&Track{
-		VideoID:  p.VideoID,
-		SongID:   songID,
-		Title:    p.Title,
-		Artist:   p.Artist,
-		Duration: p.Duration,
-	})
-	p.State, p.Stage, p.Reason, p.Updated = StateFiled, StagePlaylist, "", time.Now()
+	if p.SongID != "" {
+		p.State = StateDuplicate // the index has it already
+	} else {
+		c.insert(&Track{
+			VideoID:  p.VideoID,
+			SongID:   songID,
+			Title:    p.Title,
+			Artist:   p.Artist,
+			Duration: p.Duration,
+		})
+		p.State, p.Reason = StateFiled, ""
+	}
+	p.Stage, p.Updated = StagePlaylist, time.Now()
 	c.remember(p)
 	c.journal.append(eventOf(p))
 	return true

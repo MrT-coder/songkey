@@ -109,12 +109,16 @@ func (s *server) identify(job *catalog.Pending) bool {
 		if match, dup := s.cat.FindDuplicate(meta.Artist, meta.Title, meta.Duration); dup {
 			reason := duplicateReason(match)
 			note := ""
-			if live, ok := s.cat.Active(job.VideoID); ok && live.ID == job.ID && len(live.Targets) > 0 {
-				settled := s.fileExisting(ctx, []existing{{match.Track, live.Targets}}, 3)[0]
-				s.cat.SettleTargets(*job, settled)
-				note = "\n" + targetLines(settled)
+			done := catalog.Pending{ID: job.ID}
+			s.cat.Update(*job, func(p *catalog.Pending) {
+				if len(p.Targets) > 0 {
+					*p = toTarget(*p, match.Track, p.Targets, reason)
+					note = "\n" + targetLines(p.Targets)
+				}
+			})
+			if note == "" {
+				done, _ = s.cat.Finish(job.VideoID, catalog.StateDuplicate, reason)
 			}
-			done, _ := s.cat.Finish(job.VideoID, catalog.StateDuplicate, reason)
 			log.Printf("job %s: %s", done.ID, reason)
 			s.save()
 			s.notifier.Send(ctx, "Skipped: "+displayName(*job),
@@ -367,18 +371,25 @@ func (s *server) processPlaylist(job catalog.Pending) {
 		s.retryAndTell(ctx, job, catalog.StageMetadata, "could not read the playlist: "+err.Error())
 		return
 	}
-	queued, ok := s.expand(ctx, job, pl)
+	queued, summary, ok := s.expand(job, pl)
 	if !ok {
 		return // requested again meanwhile; the new job expands it
 	}
+	tags := "arrow_down"
+	if len(queued) == 0 {
+		tags = "white_check_mark"
+	}
+	s.notifier.Send(ctx, pl.Title, summary+"\nJob "+job.ID, notify.PriorityDefault, tags)
 	for _, p := range queued {
 		s.handOff(p, 1)
 	}
 }
 
 // expand turns a playlist that was read into one job per song, and ends its own
-// job. It returns the songs to download.
-func (s *server) expand(ctx context.Context, job catalog.Pending, pl youtube.Playlist) ([]catalog.Pending, bool) {
+// job. It returns the songs to download and a summary for a person.
+//
+// Requests for playlists wait for its lock, so nothing here may use the network.
+func (s *server) expand(job catalog.Pending, pl youtube.Playlist) (queued []catalog.Pending, summary string, ok bool) {
 	s.expandMu.Lock()
 	defer s.expandMu.Unlock()
 
@@ -387,14 +398,13 @@ func (s *server) expand(ctx context.Context, job catalog.Pending, pl youtube.Pla
 		p.Title = pl.Title
 		targets = p.Targets // may have grown since the request
 	}) {
-		return nil, false
+		return nil, "", false
 	}
 	log.Printf("playlist %q: %d entries, checking against %d indexed tracks",
 		pl.Title, len(pl.Entries), s.cat.Size())
 
-	var queued, skipped []catalog.Pending
-	var owned []existing // the skipped songs the library has
-	var ownedAt []int    // and their places in skipped
+	var skipped []catalog.Pending
+	had := 0
 	for _, e := range pl.Entries {
 		entry := catalog.Pending{
 			VideoID: e.ID, URL: "https://www.youtube.com/watch?v=" + e.ID,
@@ -407,38 +417,30 @@ func (s *server) expand(ctx context.Context, job catalog.Pending, pl youtube.Pla
 			continue
 		}
 		if reason, track, other := s.skipReason(entry, active, busy); reason != "" {
+			had++
 			entry.State, entry.Stage, entry.Reason = catalog.StateDuplicate, catalog.StageRequest, reason
 			if other != nil && len(targets) > 0 {
 				// The job that is bringing the song takes it there as well.
 				entry.Targets = nil
 				if _, ok := s.cat.AddTargets(*other, targets); !ok {
 					if t, found := s.cat.FindByVideo(other.VideoID); found { // it just ended
-						track, entry.Targets = &t, targets
+						track = &t
 					}
 				}
 			}
 			if track != nil && len(targets) > 0 {
-				owned, ownedAt = append(owned, existing{*track, targets}), append(ownedAt, len(skipped))
+				s.cat.AddPending(toTarget(entry, *track, targets, reason))
+				continue
 			}
 			skipped = append(skipped, entry)
 			continue
 		}
 		queued = append(queued, s.cat.AddPending(entry))
 	}
-	notAdded := 0
-	for i, settled := range s.fileExisting(ctx, owned, 3) {
-		skipped[ownedAt[i]].Targets = settled
-		for _, t := range settled {
-			if t.State == catalog.TargetFailed {
-				notAdded++
-				log.Printf("playlist %q: %s not added to %s: %s", pl.Title, displayName(skipped[ownedAt[i]]), t.Name, t.Reason)
-			}
-		}
-	}
 	s.cat.Log(skipped)
 
-	summary := fmt.Sprintf("%d songs found\ndownloading: %d\nalready had: %d",
-		len(pl.Entries), len(queued), len(skipped))
+	summary = fmt.Sprintf("%d songs found\ndownloading: %d\nalready had: %d",
+		len(pl.Entries), len(queued), had)
 	if pl.Unavailable > 0 {
 		summary += fmt.Sprintf("\nunavailable on YouTube: %d", pl.Unavailable)
 	}
@@ -448,22 +450,12 @@ func (s *server) expand(ctx context.Context, job catalog.Pending, pl youtube.Pla
 	for _, t := range targets {
 		summary += "\nalso going into: " + t.Name
 	}
-	if notAdded > 0 {
-		summary += fmt.Sprintf("\nalready had but not added there: %d (see /status?job=%s)", notAdded, job.ID)
-	}
 	// From here on the targets are the business of each song.
 	s.cat.Update(job, func(p *catalog.Pending) { p.Targets = nil })
 	s.cat.Finish(job.VideoID, catalog.StateExpanded, strings.Join(strings.Fields(summary), " "))
 	s.save()
-	log.Printf("playlist %q: queued %d, skipped %d", pl.Title, len(queued), len(skipped))
-
-	tags := "arrow_down"
-	if len(queued) == 0 {
-		tags = "white_check_mark"
-	}
-	s.notifier.Send(ctx, pl.Title, summary+"\nJob "+job.ID, notify.PriorityDefault, tags)
-
-	return queued, true
+	log.Printf("playlist %q: queued %d, skipped %d", pl.Title, len(queued), had)
+	return queued, summary, true
 }
 
 // skipReason says why a playlist entry needs no download, or "" when it does. It
@@ -593,6 +585,10 @@ func (s *server) filePending(ctx context.Context) error {
 		if p.State == catalog.StateReceived {
 			continue // a goroutine is working on it
 		}
+		if p.SongID != "" {
+			waiting = append(waiting, p) // nothing to ask MeTube about
+			continue
+		}
 		entry, known := metube.Entry{}, false
 		// A job that never reached MeTube has no answer there; whatever it lists
 		// belongs to an earlier request.
@@ -652,6 +648,11 @@ func (s *server) filePending(ctx context.Context) error {
 	found := make(map[string]string)
 	var arrived []catalog.Pending
 	for _, p := range waiting {
+		if p.SongID != "" {
+			found[p.VideoID] = p.SongID
+			arrived = append(arrived, p)
+			continue
+		}
 		songID, ok, err := s.locate(ctx, p, library)
 		if err != nil {
 			return err // an unanswered question is not a missing song
@@ -737,6 +738,9 @@ func (s *server) file(ctx context.Context, jobs []catalog.Pending, songIDs map[s
 	}
 	var toAdd []string
 	for _, p := range jobs {
+		if p.SongID != "" {
+			continue // only its targets are missing
+		}
 		if id := songIDs[p.VideoID]; !present[id] {
 			present[id] = true
 			toAdd = append(toAdd, id)
@@ -756,6 +760,9 @@ func (s *server) file(ctx context.Context, jobs []catalog.Pending, songIDs map[s
 	for _, p := range jobs {
 		if !s.cat.ResolvePending(p, songIDs[p.VideoID]) {
 			continue // requested again meanwhile, or a target is still open
+		}
+		if p.SongID != "" {
+			continue
 		}
 		log.Printf("job %s filed %s into %s", p.ID, displayName(p), s.cfg.playlistName)
 		if p.Batch == "" {
