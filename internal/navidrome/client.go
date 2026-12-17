@@ -8,11 +8,13 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -46,6 +48,30 @@ type Playlist struct {
 	Name      string `json:"name"`
 	SongCount int    `json:"songCount"`
 	Entry     []Song `json:"entry"`
+	// Owner is empty when the server does not say.
+	Owner string `json:"owner"`
+	// ReadOnly is set by newer servers: true for smart playlists and for those of
+	// other users.
+	ReadOnly *bool `json:"readonly"`
+}
+
+// Error is a request Navidrome understood and refused.
+type Error struct {
+	Method  string
+	Code    int
+	Message string
+}
+
+func (e *Error) Error() string {
+	return fmt.Sprintf("%s: navidrome error %d: %s", e.Method, e.Code, e.Message)
+}
+
+// Final reports whether err is a refusal that asking again will not change: no
+// permission, or no such playlist or song.
+func Final(err error) bool {
+	const notAuthorized, notFound = 50, 70
+	var e *Error
+	return errors.As(err, &e) && (e.Code == notAuthorized || e.Code == notFound)
 }
 
 // New builds a client. baseURL is the server root, e.g. http://host:4533.
@@ -126,8 +152,7 @@ func (c *Client) call(ctx context.Context, method string, params url.Values) (*e
 		return nil, fmt.Errorf("%s: decoding response: %w", method, err)
 	}
 	if env.Response.Error != nil {
-		return nil, fmt.Errorf("%s: navidrome error %d: %s",
-			method, env.Response.Error.Code, env.Response.Error.Message)
+		return nil, &Error{Method: method, Code: env.Response.Error.Code, Message: env.Response.Error.Message}
 	}
 	return &env, nil
 }
@@ -140,16 +165,41 @@ func (c *Client) Ping(ctx context.Context) error {
 
 // FindPlaylist resolves a playlist by its display name.
 func (c *Client) FindPlaylist(ctx context.Context, name string) (Playlist, error) {
-	env, err := c.call(ctx, "getPlaylists", nil)
+	all, err := c.Playlists(ctx)
 	if err != nil {
 		return Playlist{}, err
 	}
-	for _, p := range env.Response.Playlists.Playlist {
+	for _, p := range all {
 		if p.Name == name {
 			return p, nil
 		}
 	}
 	return Playlist{}, fmt.Errorf("playlist %q not found", name)
+}
+
+// Playlists lists every playlist the user can see, without their songs.
+func (c *Client) Playlists(ctx context.Context) ([]Playlist, error) {
+	env, err := c.call(ctx, "getPlaylists", nil)
+	if err != nil {
+		return nil, err
+	}
+	return env.Response.Playlists.Playlist, nil
+}
+
+// CanEdit reports whether the user may add songs to a playlist. Older servers do
+// not mark smart playlists, so for those the answer may be too optimistic.
+func (c *Client) CanEdit(p Playlist) bool {
+	if p.ReadOnly != nil {
+		return !*p.ReadOnly
+	}
+	return p.Owner == "" || strings.EqualFold(p.Owner, c.user)
+}
+
+// CheckSong returns nil when the library still has a song. Adding an id that is
+// gone would leave a dead entry in the playlist.
+func (c *Client) CheckSong(ctx context.Context, id string) error {
+	_, err := c.call(ctx, "getSong", url.Values{"id": {id}})
+	return err
 }
 
 // GetPlaylist returns a playlist with all of its songs.

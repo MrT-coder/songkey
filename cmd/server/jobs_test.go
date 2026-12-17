@@ -34,6 +34,11 @@ type world struct {
 	playlist []navidrome.Song
 	addFails bool     // Navidrome refuses to change the playlist
 	told     []string // notifications, "title\nbody"
+
+	others     map[string][]navidrome.Song // playlists besides the main one
+	othersFail map[string]any              // the error Navidrome answers when they change
+	down       bool                        // Navidrome does not answer
+	stuck      bool                        // MeTube says ok but clears nothing
 }
 
 func newWorld(t *testing.T) *world {
@@ -57,6 +62,29 @@ func newWorld(t *testing.T) *world {
 		defer w.mu.Unlock()
 		_ = json.NewEncoder(rw).Encode(map[string]any{"done": w.done, "queue": w.queue, "pending": []any{}})
 	})
+	mux.HandleFunc("/delete", func(rw http.ResponseWriter, r *http.Request) {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		var body struct {
+			IDs         []string `json:"ids"`
+			Where       string   `json:"where"`
+			DeleteFiles *bool    `json:"delete_files"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Where != "done" || body.DeleteFiles == nil || *body.DeleteFiles {
+			http.Error(rw, "this would cancel downloads or delete files", http.StatusBadRequest)
+			return
+		}
+		for _, id := range body.IDs { // MeTube keys its list by URL
+			for i, e := range w.done {
+				if e["url"] == id && !w.stuck {
+					w.done = append(w.done[:i:i], w.done[i+1:]...)
+					break
+				}
+			}
+		}
+		fmt.Fprint(rw, `{"status":"ok"}`)
+	})
 	mux.HandleFunc("/ntfy", func(_ http.ResponseWriter, r *http.Request) {
 		body := make([]byte, 4096)
 		n, _ := r.Body.Read(body)
@@ -68,9 +96,41 @@ func newWorld(t *testing.T) *world {
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		res := map[string]any{"status": "ok"}
+		if w.down {
+			http.Error(rw, "down", http.StatusServiceUnavailable)
+			return
+		}
+		if id := r.URL.Query().Get("id") + r.URL.Query().Get("playlistId"); w.others[id] != nil {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "getPlaylist"):
+				res["playlist"] = map[string]any{"id": id, "entry": w.others[id]}
+			case w.othersFail != nil:
+				res["error"] = w.othersFail
+			default:
+				for _, song := range r.URL.Query()["songIdToAdd"] {
+					w.others[id] = append(w.others[id], navidrome.Song{ID: song})
+				}
+			}
+			_ = json.NewEncoder(rw).Encode(map[string]any{"subsonic-response": res})
+			return
+		}
 		switch strings.TrimPrefix(r.URL.Path, "/rest/") {
 		case "getPlaylist":
 			res["playlist"] = map[string]any{"id": "pl-1", "entry": w.playlist}
+		case "getPlaylists":
+			res["playlists"] = map[string]any{"playlist": []map[string]any{
+				{"id": "pl-1", "name": "songkey", "songCount": 2, "owner": "u"},
+				{"id": "gym", "name": "Gym", "songCount": 1, "owner": "U"},
+				{"id": "smart", "name": "Smart", "owner": "u", "readonly": true},
+				{"id": "theirs", "name": "Theirs", "owner": "other"},
+			}}
+		case "getSong":
+			res["error"] = map[string]any{"code": 70, "message": "data not found"}
+			for _, song := range w.library {
+				if song.ID == r.URL.Query().Get("id") {
+					delete(res, "error")
+				}
+			}
 		case "search3":
 			res["searchResult3"] = map[string]any{"song": w.library}
 		case "updatePlaylist":

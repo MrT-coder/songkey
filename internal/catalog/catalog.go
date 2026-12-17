@@ -110,6 +110,11 @@ type Pending struct {
 	Force bool `json:"force,omitempty"`
 	// Filename is what MeTube reported once the download finished.
 	Filename string `json:"filename,omitempty"`
+	// Targets are the playlists it goes into besides the main one.
+	Targets []Target `json:"targets,omitempty"`
+	// SongID is set when the library already has the song and the job only takes
+	// it to its targets. Such a job never touches MeTube and ends as a duplicate.
+	SongID string `json:"songId,omitempty"`
 
 	// Attempts counts how many worker passes have looked for this track.
 	Attempts int       `json:"attempts"`
@@ -419,6 +424,8 @@ func (c *Catalog) AddAll(jobs []Pending) []Pending {
 			old.State, old.Reason, old.Updated = StateDuplicate, "replaced by a newer request, job "+p.ID, now
 			c.remember(old)
 			events = append(events, eventOf(old))
+			// The song is still wanted wherever the old request wanted it.
+			p.Targets = mergeTargets(p.Targets, old.Targets)
 		}
 		c.pending[p.VideoID] = &p
 		events = append(events, eventOf(&p))
@@ -556,23 +563,28 @@ func (c *Catalog) PendingCount() int {
 
 // ResolvePending marks a download as filed and promotes it into the index.
 // Like Update, it reports false and changes nothing when the video has been
-// requested again meanwhile.
+// requested again meanwhile, or while it still has to reach another playlist.
 func (c *Catalog) ResolvePending(job Pending, songID string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	p, ok := c.pending[job.VideoID]
-	if !ok || p.ID != job.ID {
+	if !ok || p.ID != job.ID || len(p.PendingTargets()) > 0 {
 		return false
 	}
 	delete(c.pending, job.VideoID)
-	c.insert(&Track{
-		VideoID:  p.VideoID,
-		SongID:   songID,
-		Title:    p.Title,
-		Artist:   p.Artist,
-		Duration: p.Duration,
-	})
-	p.State, p.Stage, p.Reason, p.Updated = StateFiled, StagePlaylist, "", time.Now()
+	if p.SongID != "" {
+		p.State = StateDuplicate // the index has it already
+	} else {
+		c.insert(&Track{
+			VideoID:  p.VideoID,
+			SongID:   songID,
+			Title:    p.Title,
+			Artist:   p.Artist,
+			Duration: p.Duration,
+		})
+		p.State, p.Reason = StateFiled, ""
+	}
+	p.Stage, p.Updated = StagePlaylist, time.Now()
 	c.remember(p)
 	c.journal.append(eventOf(p))
 	return true

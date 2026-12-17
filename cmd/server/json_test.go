@@ -17,7 +17,8 @@ import (
 // handler paths that never reach Navidrome, MeTube or YouTube.
 func jsonServer(t *testing.T, token string) *server {
 	t.Helper()
-	cat, err := catalog.Load(filepath.Join(t.TempDir(), "catalog.json"))
+	path := filepath.Join(t.TempDir(), "catalog.json")
+	cat, err := catalog.Load(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -27,6 +28,7 @@ func jsonServer(t *testing.T, token string) *server {
 		guard:    newAuthGuard(3, time.Minute, 10*time.Minute),
 	}
 	s.cfg.apiToken = token
+	s.cfg.dataPath = path
 	s.cfg.playlistName = "songkey"
 	s.playlistID = "pl-1"
 	return s

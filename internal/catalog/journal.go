@@ -55,6 +55,8 @@ type Event struct {
 	Playlist  string `json:"playlist,omitempty"`
 	Source    string `json:"source,omitempty"`
 	Folder    string `json:"folder,omitempty"`
+	// Targets are the extra playlists, with their outcome at this point.
+	Targets []Target `json:"targets,omitempty"`
 }
 
 // journal is the append-only event log, one JSON object per line.
@@ -157,6 +159,7 @@ func eventOf(p *Pending) Event {
 		State: p.State, Stage: p.Stage, Detail: p.Reason, File: p.Filename,
 		Seconds: p.Duration, Force: p.Force, URL: p.URL, Playlist: p.Playlist,
 		Batch: p.Batch, BatchName: p.BatchName, Source: p.Source, Folder: p.Folder,
+		Targets: p.Targets,
 	}
 }
 
@@ -167,6 +170,7 @@ func jobOf(e Event) Pending {
 		State: e.State, Stage: e.Stage, Reason: e.Detail, Filename: e.File,
 		Duration: e.Seconds, Force: e.Force, URL: e.URL, Playlist: e.Playlist,
 		Batch: e.Batch, BatchName: e.BatchName, Source: e.Source, Folder: e.Folder, Created: e.Time, Updated: e.Time,
+		Targets: e.Targets,
 	}
 }
 

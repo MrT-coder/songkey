@@ -135,7 +135,7 @@ directory, so finished downloads show up in the library.
 
 Every release publishes `ghcr.io/mrt-coder/songkey` for `linux/amd64` and
 `linux/arm64` (a Raspberry Pi works), so nothing is compiled on the server.
-Tags: `latest`, `0.2` and `0.2.2`.
+Tags: `latest`, `0.3` and `0.3.0`.
 
 Put [`songkey.yml`](songkey.yml) and your `.env` in one folder:
 
@@ -297,6 +297,32 @@ unseen. Downloads in a format other than `METUBE_FORMAT` are left alone.
 A song counts as `filed` only when Navidrome has the file MeTube reported, or a
 song with the same artist, title and duration.
 
+### Clearing MeTube's list
+
+Clear it with `/metube/clear` rather than in MeTube. songkey reads the outcome of
+each download from that list; when an entry disappears too early, the song is taken
+for lost and downloaded again. `/metube/clear` leaves the entries still in use and
+never cancels a download in progress.
+
+**Check `DELETE_FILE_ON_TRASHCAN` in MeTube first.** When it is `true`, MeTube
+deletes the music file along with the entry, whoever asks for it, and songkey can
+neither see nor override that. It is off by default.
+
+## Filing into another playlist too
+
+Every song goes into the main playlist. Add `target=<id>` to `/add` and it also
+goes into a second one; `/playlists` lists the ids. With a YouTube playlist the
+target applies to all of its songs.
+
+- A song you already have is added to the target without downloading it again.
+- A song already there is not added twice.
+- If Navidrome refuses the target, the song stays in the main playlist. Passing
+  problems are tried again for a few minutes; after that you get a notification.
+- Songs are added as they arrive, so the order of an album is not guaranteed.
+
+The target must belong to the `NAVIDROME_USER` songkey runs with. Smart playlists
+and those of other users are refused before anything is downloaded.
+
 ## Keeping the playlist in sync
 
 The worker only files what songkey itself queued and managed to recognise in
@@ -329,17 +355,19 @@ a public hostname (a Cloudflare Tunnel, for instance):
 
 | Endpoint | Purpose |
 |---|---|
-| `GET/POST /add?url=…` | check, enqueue and file. `&force=1` overrides a duplicate verdict |
+| `GET/POST /add?url=…` | check, enqueue and file. `&force=1` overrides a duplicate verdict, `&target=<id>` also adds it to another playlist |
 | `POST /reindex` | rebuild the catalog from the playlist |
 | `GET /status` | jobs in progress and the 20 most recent finished ones, each with its state and reason |
 | `GET /status?job=<id>` | everything known about one job (by job id or YouTube video id), with its history; for a playlist, also its songs |
 | `GET /failed` | every song that was requested and never arrived, with where and why |
+| `GET /playlists` | the Navidrome playlists that can be a `target`, with their ids |
 | `GET/POST /retry?job=<id>` | try a failed job again, or bring a scheduled retry forward. `?all=1` retries everything in `/failed` |
+| `POST /metube/clear?what=finished` | tidy MeTube's completed list: `finished`, `failed` or `all` |
 | `GET /health` | liveness |
 
 ### JSON replies
 
-`/add`, `/status`, `/failed` and `/retry` answer in plain text by default. Add `format=json` (query
+`/add`, `/status`, `/failed`, `/retry`, `/playlists` and `/metube/clear` answer in plain text by default. Add `format=json` (query
 parameter, form field or JSON body field) to get the same outcome as data, for
 a player, a dashboard or a script. The HTTP status is the same in both shapes.
 
@@ -371,16 +399,30 @@ a player, a dashboard or a script. The HTTP status is the same in both shapes.
 the outcome will also arrive as a notification; otherwise poll
 `/status?job=<id>&format=json`, which returns `{"job": {...}}`.
 
+With `target=<id>`, every reply also has `target`: `id`, `name`, `state` and, when
+it failed, `reason`. Its `state` is `pending`, `added`, `already_there` or
+`failed`. `already_have` usually settles it at once, and stays a 409 even when the
+song was added to the target. If Navidrome could not do it right then, it is
+`pending` and the reply also has the `job` that goes on with it; that job ends as
+`duplicate`, because nothing was downloaded. Naming the main playlist is the same as naming none.
+
 A job's `state` is one of `received`, `queued`, `downloaded`, `retrying`, `filed`,
 `failed`, `duplicate` or `expanded`. `reason` explains `retrying`, `failed` and
 `duplicate`, and `stage` says where it happened. A `retrying` job also carries
 `retries` and `next_try`. The job of a playlist request has `playlist` and an empty
 `video_id`; its songs point back to it with `batch`. `source` is `metube` for a
-download that was started in MeTube itself.
+download that was started in MeTube itself. `targets` lists the extra playlists of a
+job, in the same form as `target`: there can be several when the same song was
+asked for more than once. Once a playlist request is `expanded` it has no `targets`
+of its own; they are on its songs. A song skipped because another job is already
+bringing it has none either: that job, named in `reason`, carries them.
 
 `/status?job=<id>&format=json` adds `events` (`time`, `state`, `stage`, `detail`)
 and, for a playlist, `songs`. `/failed?format=json` returns `{"failed": [...]}` and
 `/retry?format=json` returns `{"retrying": [...]}`, both lists of jobs.
+`/playlists?format=json` returns `{"playlists": [{"id", "name", "song_count",
+"default"}]}`, where `default` marks the main one. `/metube/clear?format=json`
+returns `{"cleared": 12, "kept": 1}`; `kept` counts the entries still in use.
 
 `/status?format=json` returns:
 
@@ -389,9 +431,14 @@ and, for a playlist, `songs`. `/failed?format=json` returns `{"failed": [...]}` 
   "playlist": { "id": "…", "name": "songkey" },
   "indexed": 1212,
   "active": [ { "id": "3fa91c", "state": "queued", "...": "..." } ],
-  "recent": [ { "id": "9b02de", "state": "failed", "reason": "…" } ]
+  "recent": [ { "id": "9b02de", "state": "failed", "reason": "…" } ],
+  "version": "v0.3.0",
+  "features": ["target", "metube_clear"]
 }
 ```
+
+`features` tells a client what this server can do. Servers older than v0.3.0 do not
+send it.
 
 Errors carry a stable `code` and a human `message`:
 
@@ -401,12 +448,15 @@ Errors carry a stable `code` and a human `message`:
 
 | `code` | Status |
 |---|---|
-| `missing_url`, `invalid_url`, `channel_not_supported` | 400 |
+| `missing_url`, `invalid_url`, `channel_not_supported`, `invalid_what` | 400 |
 | `unauthorized` | 401 |
-| `job_not_found` | 404 |
+| `target_not_writable` | 403 |
+| `job_not_found`, `target_not_found` | 404 |
+| `method_not_allowed` | 405 |
 | `not_retryable` | 409 |
 | `too_many_attempts` | 429 |
 | `history_unreadable` | 500 |
+| `target_unavailable`, `navidrome_unreachable`, `metube_unreachable` | 502 |
 
 ## Configuration
 

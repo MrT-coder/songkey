@@ -108,11 +108,21 @@ func (s *server) identify(job *catalog.Pending) bool {
 	if !job.Force {
 		if match, dup := s.cat.FindDuplicate(meta.Artist, meta.Title, meta.Duration); dup {
 			reason := duplicateReason(match)
-			done, _ := s.cat.Finish(job.VideoID, catalog.StateDuplicate, reason)
+			note := ""
+			done := catalog.Pending{ID: job.ID}
+			s.cat.Update(*job, func(p *catalog.Pending) {
+				if len(p.Targets) > 0 {
+					*p = toTarget(*p, match.Track, p.Targets, reason)
+					note = "\n" + targetLines(p.Targets)
+				}
+			})
+			if note == "" {
+				done, _ = s.cat.Finish(job.VideoID, catalog.StateDuplicate, reason)
+			}
 			log.Printf("job %s: %s", done.ID, reason)
 			s.save()
 			s.notifier.Send(ctx, "Skipped: "+displayName(*job),
-				reason+"\n\nSend it again with force=1 to download anyway.\nJob "+done.ID,
+				reason+note+"\n\nSend it again with force=1 to download anyway.\nJob "+done.ID,
 				notify.PriorityDefault, "no_entry_sign")
 			return false
 		}
@@ -296,7 +306,7 @@ func shorten(text string, max int) string {
 // Listing a playlist takes around a minute on modest hardware — longer than a
 // phone shortcut will wait — so the request is answered immediately. It is a job
 // like any other: if the machine goes down halfway, it is resumed.
-func (s *server) addPlaylist(w http.ResponseWriter, asJSON bool, rawURL string, force bool) {
+func (s *server) addPlaylist(w http.ResponseWriter, asJSON bool, rawURL string, force bool, targets []catalog.Target) {
 	msg := "PLAYLIST RECEIVED\n"
 	var pl playlistView
 	id, _ := youtube.ExtractPlaylistID(rawURL)
@@ -310,24 +320,33 @@ func (s *server) addPlaylist(w http.ResponseWriter, asJSON bool, rawURL string, 
 		log.Printf("preview of playlist %s failed (the reply will not name it): %v", id, err)
 	}
 	msg += "Checking it against your library.\n\n"
+	if len(targets) > 0 {
+		msg += "Its songs will also go into " + targets[0].Name + ".\n"
+	}
 	if s.notifier.Enabled() {
 		msg += "You will get a notification when the downloads are queued."
 	} else {
 		msg += "Check /status or the logs to see the result."
 	}
 
+	s.expandMu.Lock()
+	defer s.expandMu.Unlock()
 	job, busy := s.cat.Active(playlistKey(id))
+	if busy && len(targets) > 0 {
+		job, busy = s.cat.AddTargets(job, targets)
+		s.save()
+	}
 	if !busy || job.State == catalog.StateRetrying {
 		job = s.cat.AddPending(catalog.Pending{
 			VideoID: playlistKey(id), Playlist: id, URL: rawURL,
-			Title: pl.Name, State: catalog.StateReceived, Force: force,
+			Title: pl.Name, State: catalog.StateReceived, Force: force, Targets: targets,
 		})
 		s.save()
 		s.dispatch(job)
 	}
 	v := viewJob(job)
 	replyAdd(w, asJSON, http.StatusAccepted, msg,
-		addResult{Result: "playlist_received", Playlist: &pl, Job: &v, Notify: s.notifier.Enabled()})
+		addResult{Result: "playlist_received", Playlist: &pl, Job: &v, Target: viewTarget(targets, targets), Notify: s.notifier.Enabled()})
 }
 
 // processPlaylist queues every track of a playlist that is not already in the
@@ -352,24 +371,67 @@ func (s *server) processPlaylist(job catalog.Pending) {
 		s.retryAndTell(ctx, job, catalog.StageMetadata, "could not read the playlist: "+err.Error())
 		return
 	}
-	s.cat.Update(job, func(p *catalog.Pending) { p.Title = pl.Title })
+	queued, summary, ok := s.expand(job, pl)
+	if !ok {
+		return // requested again meanwhile; the new job expands it
+	}
+	tags := "arrow_down"
+	if len(queued) == 0 {
+		tags = "white_check_mark"
+	}
+	s.notifier.Send(ctx, pl.Title, summary+"\nJob "+job.ID, notify.PriorityDefault, tags)
+	for _, p := range queued {
+		s.handOff(p, 1)
+	}
+}
+
+// expand turns a playlist that was read into one job per song, and ends its own
+// job. It returns the songs to download and a summary for a person.
+//
+// Requests for playlists wait for its lock, so nothing here may use the network.
+func (s *server) expand(job catalog.Pending, pl youtube.Playlist) (queued []catalog.Pending, summary string, ok bool) {
+	s.expandMu.Lock()
+	defer s.expandMu.Unlock()
+
+	var targets []catalog.Target
+	if !s.cat.Update(job, func(p *catalog.Pending) {
+		p.Title = pl.Title
+		targets = p.Targets // may have grown since the request
+	}) {
+		return nil, "", false
+	}
 	log.Printf("playlist %q: %d entries, checking against %d indexed tracks",
 		pl.Title, len(pl.Entries), s.cat.Size())
 
-	var queued, skipped []catalog.Pending
+	var skipped []catalog.Pending
+	had := 0
 	for _, e := range pl.Entries {
 		entry := catalog.Pending{
 			VideoID: e.ID, URL: "https://www.youtube.com/watch?v=" + e.ID,
 			Title: e.Title, Artist: e.Artist, Duration: e.Duration, Force: job.Force,
-			State: catalog.StateReceived, Batch: job.ID, BatchName: pl.Title,
+			State: catalog.StateReceived, Batch: job.ID, BatchName: pl.Title, Targets: targets,
 		}
 		active, busy := s.cat.Active(e.ID)
 		if busy && active.Batch == job.ID {
 			// Written down by an earlier run that was cut short, or listed twice.
 			continue
 		}
-		if reason := s.skipReason(entry, active, busy); reason != "" {
+		if reason, track, other := s.skipReason(entry, active, busy); reason != "" {
+			had++
 			entry.State, entry.Stage, entry.Reason = catalog.StateDuplicate, catalog.StageRequest, reason
+			if other != nil && len(targets) > 0 {
+				// The job that is bringing the song takes it there as well.
+				entry.Targets = nil
+				if _, ok := s.cat.AddTargets(*other, targets); !ok {
+					if t, found := s.cat.FindByVideo(other.VideoID); found { // it just ended
+						track = &t
+					}
+				}
+			}
+			if track != nil && len(targets) > 0 {
+				s.cat.AddPending(toTarget(entry, *track, targets, reason))
+				continue
+			}
 			skipped = append(skipped, entry)
 			continue
 		}
@@ -377,47 +439,45 @@ func (s *server) processPlaylist(job catalog.Pending) {
 	}
 	s.cat.Log(skipped)
 
-	summary := fmt.Sprintf("%d songs found\ndownloading: %d\nalready had: %d",
-		len(pl.Entries), len(queued), len(skipped))
+	summary = fmt.Sprintf("%d songs found\ndownloading: %d\nalready had: %d",
+		len(pl.Entries), len(queued), had)
 	if pl.Unavailable > 0 {
 		summary += fmt.Sprintf("\nunavailable on YouTube: %d", pl.Unavailable)
 	}
 	if len(pl.Entries) == s.cfg.maxPlaylistItems {
 		summary += fmt.Sprintf("\n\nOnly the first %d entries were read.", s.cfg.maxPlaylistItems)
 	}
+	for _, t := range targets {
+		summary += "\nalso going into: " + t.Name
+	}
+	// From here on the targets are the business of each song.
+	s.cat.Update(job, func(p *catalog.Pending) { p.Targets = nil })
 	s.cat.Finish(job.VideoID, catalog.StateExpanded, strings.Join(strings.Fields(summary), " "))
 	s.save()
-	log.Printf("playlist %q: queued %d, skipped %d", pl.Title, len(queued), len(skipped))
-
-	tags := "arrow_down"
-	if len(queued) == 0 {
-		tags = "white_check_mark"
-	}
-	s.notifier.Send(ctx, pl.Title, summary+"\nJob "+job.ID, notify.PriorityDefault, tags)
-
-	for _, p := range queued {
-		s.handOff(p, 1)
-	}
+	log.Printf("playlist %q: queued %d, skipped %d", pl.Title, len(queued), had)
+	return queued, summary, true
 }
 
-// skipReason says why a playlist entry needs no download, or "" when it does.
-func (s *server) skipReason(e, active catalog.Pending, busy bool) string {
+// skipReason says why a playlist entry needs no download, or "" when it does. It
+// also returns what makes it unnecessary: the library song, or the job that is
+// already bringing it.
+func (s *server) skipReason(e, active catalog.Pending, busy bool) (string, *catalog.Track, *catalog.Pending) {
 	if busy {
-		return "already requested, job " + active.ID
+		return "already requested, job " + active.ID, nil, &active
 	}
 	if e.Force {
-		return ""
+		return "", nil, nil
 	}
 	if t, found := s.cat.FindByVideo(e.VideoID); found {
-		return fmt.Sprintf("already in the library: %s - %s", t.Artist, t.Title)
+		return fmt.Sprintf("already in the library: %s - %s", t.Artist, t.Title), &t, nil
 	}
 	if match, dup := s.cat.FindDuplicate(e.Artist, e.Title, e.Duration); dup {
-		return duplicateReason(match)
+		return duplicateReason(match), &match.Track, nil
 	}
 	if p, dup := s.cat.FindPendingDuplicate(e.Artist, e.Title, e.Duration); dup {
-		return fmt.Sprintf("same song as %s, job %s", displayName(p), p.ID)
+		return fmt.Sprintf("same song as %s, job %s", displayName(p), p.ID), nil, &p
 	}
-	return ""
+	return "", nil, nil
 }
 
 // tellBatch reports a playlist once none of its songs is waiting any more.
@@ -525,6 +585,10 @@ func (s *server) filePending(ctx context.Context) error {
 		if p.State == catalog.StateReceived {
 			continue // a goroutine is working on it
 		}
+		if p.SongID != "" {
+			waiting = append(waiting, p) // nothing to ask MeTube about
+			continue
+		}
 		entry, known := metube.Entry{}, false
 		// A job that never reached MeTube has no answer there; whatever it lists
 		// belongs to an earlier request.
@@ -584,6 +648,11 @@ func (s *server) filePending(ctx context.Context) error {
 	found := make(map[string]string)
 	var arrived []catalog.Pending
 	for _, p := range waiting {
+		if p.SongID != "" {
+			found[p.VideoID] = p.SongID
+			arrived = append(arrived, p)
+			continue
+		}
 		songID, ok, err := s.locate(ctx, p, library)
 		if err != nil {
 			return err // an unanswered question is not a missing song
@@ -669,6 +738,9 @@ func (s *server) file(ctx context.Context, jobs []catalog.Pending, songIDs map[s
 	}
 	var toAdd []string
 	for _, p := range jobs {
+		if p.SongID != "" {
+			continue // only its targets are missing
+		}
 		if id := songIDs[p.VideoID]; !present[id] {
 			present[id] = true
 			toAdd = append(toAdd, id)
@@ -684,9 +756,13 @@ func (s *server) file(ctx context.Context, jobs []catalog.Pending, songIDs map[s
 			return fmt.Errorf("adding to playlist: %w", err)
 		}
 	}
+	s.fileTargets(ctx, jobs, songIDs)
 	for _, p := range jobs {
 		if !s.cat.ResolvePending(p, songIDs[p.VideoID]) {
-			continue // requested again meanwhile; the new job runs its own course
+			continue // requested again meanwhile, or a target is still open
+		}
+		if p.SongID != "" {
+			continue
 		}
 		log.Printf("job %s filed %s into %s", p.ID, displayName(p), s.cfg.playlistName)
 		if p.Batch == "" {
@@ -954,6 +1030,7 @@ func again(old catalog.Pending) catalog.Pending {
 		VideoID: old.VideoID, URL: old.URL, Title: old.Title, Artist: old.Artist, Duration: old.Duration,
 		Force: old.Force, State: catalog.StateReceived, Stage: old.Stage, Playlist: old.Playlist,
 		Batch: old.Batch, BatchName: old.BatchName, Source: old.Source, Folder: old.Folder,
+		Targets: old.FreshTargets(),
 	}
 	if job.URL == "" {
 		job.URL = "https://www.youtube.com/watch?v=" + old.VideoID
