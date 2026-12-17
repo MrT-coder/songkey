@@ -207,7 +207,29 @@ func (c *Catalog) BatchJobs(batchID string) ([]Pending, error) {
 
 // Unresolved lists the songs whose most recent request failed and that are
 // neither in the library index nor being retried, newest first.
+//
+// A song that arrived some other way counts as present, by the same rule that
+// would skip it if it were requested again. One requested with force=1 does not:
+// there the library having it was no reason to stop.
 func (c *Catalog) Unresolved() ([]Pending, error) {
+	failed, err := c.failedRequests()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Pending, 0, len(failed))
+	for _, p := range failed {
+		if !p.Force && p.Playlist == "" {
+			if _, have := c.FindDuplicate(p.Artist, p.Title, p.Duration); have {
+				continue
+			}
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+// failedRequests is Unresolved judging by the video id alone.
+func (c *Catalog) failedRequests() ([]Pending, error) {
 	last, err := c.fold(func(Event) bool { return true }, func(e Event) string { return e.VideoID })
 	if err != nil {
 		return nil, err
