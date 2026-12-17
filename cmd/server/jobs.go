@@ -393,6 +393,7 @@ func (s *server) expand(job catalog.Pending, pl youtube.Playlist) (queued []cata
 	s.expandMu.Lock()
 	defer s.expandMu.Unlock()
 
+	album := albumOf(job, pl, s.cfg.maxPlaylistItems)
 	var targets []catalog.Target
 	if !s.cat.Update(job, func(p *catalog.Pending) {
 		p.Title = pl.Title
@@ -410,6 +411,11 @@ func (s *server) expand(job catalog.Pending, pl youtube.Playlist) (queued []cata
 			VideoID: e.ID, URL: "https://www.youtube.com/watch?v=" + e.ID,
 			Title: e.Title, Artist: e.Artist, Duration: e.Duration, Force: job.Force,
 			State: catalog.StateReceived, Batch: job.ID, BatchName: pl.Title, Targets: targets,
+		}
+		if album != nil {
+			own := *album
+			own.Track = e.Index
+			entry.Album = &own
 		}
 		active, busy := s.cat.Active(e.ID)
 		if busy && active.Batch == job.ID {
@@ -548,7 +554,7 @@ func (s *server) tellBatch(batchID string) {
 // library?". Asking only Navidrome — as this once did — cannot tell a failed
 // download from a slow scan, so failures looked like songs that never arrived.
 func (s *server) filePending(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 
 	settled := make(map[string]bool) // playlists with a song that just ended
@@ -635,6 +641,10 @@ func (s *server) filePending(ctx context.Context) error {
 		return nil
 	}
 
+	// The library reads a file once, so its tags are settled before asking for it.
+	library := s.libraryLister(ctx)
+	waiting = s.tagDownloads(ctx, waiting, library)
+
 	// A scan in progress means the results are not ready yet; wait it out
 	// rather than piling another scan onto a slow machine.
 	if scanning, err := s.nd.Scanning(ctx); err != nil {
@@ -644,7 +654,6 @@ func (s *server) filePending(ctx context.Context) error {
 	}
 
 	log.Printf("worker: looking for %d pending download(s)", len(waiting))
-	library := s.libraryLister(ctx)
 	found := make(map[string]string)
 	var arrived []catalog.Pending
 	for _, p := range waiting {
@@ -697,7 +706,8 @@ func (s *server) filePending(ctx context.Context) error {
 	// Triggering a scan requires an admin account. Without one the service
 	// still works — it just waits for Navidrome's own scheduled scan instead
 	// of asking for one — so this is reported once and never treated as fatal.
-	if len(waiting) > len(arrived) {
+	if len(waiting) > len(arrived) || s.retagged {
+		s.retagged = false
 		if err := s.nd.StartScan(ctx); err != nil && !s.scanWarned {
 			s.scanWarned = true
 			log.Printf("cannot trigger library scans (%v). "+
@@ -829,12 +839,35 @@ func (s *server) locate(ctx context.Context, p catalog.Pending, library func() (
 	}
 
 	if p.Filename != "" {
-		songs, err := library()
+		all, err := library()
 		if err != nil {
 			return "", false, err
 		}
+		// The link inside the file is the surest sign: the path a library reports
+		// may be made of the tags, which are not those of the download any more.
+		replaced := ""
+		songs := make([]navidrome.Song, 0, len(all))
+		for _, song := range all {
+			link, known := youtube.LinkID(song.Comment)
+			if known && link != p.VideoID {
+				continue // the download of another video
+			}
+			songs = append(songs, song)
+			if !known {
+				continue
+			}
+			if _, old := before[song.ID]; !old {
+				return song.ID, true, nil
+			}
+			replaced = song.ID
+		}
 		if id, ok := findByFile(songs, p.Filename); ok {
 			return id, true, nil
+		}
+		// A forced download may write over the file the library had. After one scan
+		// without a new song, that is what happened.
+		if replaced != "" && p.Attempts > 0 {
+			return replaced, true, nil
 		}
 		want := catalog.Key(p.Artist, p.Title)
 		for _, song := range songs {
@@ -1030,7 +1063,7 @@ func again(old catalog.Pending) catalog.Pending {
 		VideoID: old.VideoID, URL: old.URL, Title: old.Title, Artist: old.Artist, Duration: old.Duration,
 		Force: old.Force, State: catalog.StateReceived, Stage: old.Stage, Playlist: old.Playlist,
 		Batch: old.Batch, BatchName: old.BatchName, Source: old.Source, Folder: old.Folder,
-		Targets: old.FreshTargets(),
+		Targets: old.FreshTargets(), Album: old.Album,
 	}
 	if job.URL == "" {
 		job.URL = "https://www.youtube.com/watch?v=" + old.VideoID

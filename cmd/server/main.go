@@ -25,9 +25,11 @@ import (
 	"time"
 
 	"github.com/MrT-coder/songkey/internal/catalog"
+	"github.com/MrT-coder/songkey/internal/deezer"
 	"github.com/MrT-coder/songkey/internal/metube"
 	"github.com/MrT-coder/songkey/internal/navidrome"
 	"github.com/MrT-coder/songkey/internal/notify"
+	"github.com/MrT-coder/songkey/internal/tidy"
 	"github.com/MrT-coder/songkey/internal/youtube"
 )
 
@@ -52,6 +54,8 @@ type config struct {
 	metubeQuality    string
 	metubeFormat     string
 	metubeFolder     string
+	musicDir         string
+	artistAliases    map[string]string
 	ytdlpBinary      string
 	maxPlaylistItems int
 	ntfyURL          string
@@ -74,6 +78,7 @@ func loadConfig() (config, error) {
 		metubeQuality:    env("METUBE_QUALITY", "best"),
 		metubeFormat:     env("METUBE_FORMAT", "mp3"),
 		metubeFolder:     os.Getenv("METUBE_FOLDER"),
+		musicDir:         os.Getenv("MUSIC_DIR"),
 		ytdlpBinary:      env("YTDLP_BIN", "yt-dlp"),
 		maxPlaylistItems: envInt("PLAYLIST_MAX_ITEMS", 100),
 		ntfyURL:          os.Getenv("NTFY_URL"),
@@ -87,6 +92,9 @@ func loadConfig() (config, error) {
 		return c, fmt.Errorf("RETRY_DELAYS: %w", err)
 	}
 	c.retryDelays = delays
+	if c.artistAliases, err = parseAliases(os.Getenv("ARTIST_ALIASES")); err != nil {
+		return c, fmt.Errorf("ARTIST_ALIASES: %w", err)
+	}
 
 	var missing []string
 	if c.navidromeURL == "" {
@@ -185,6 +193,16 @@ type server struct {
 	// every worker pass.
 	scanWarned bool
 
+	// albums is where real albums are looked up; nil leaves tags to what YouTube
+	// and the library say.
+	albums tidy.Catalogue
+
+	// recent are the tags given lately, which the library may not list yet.
+	recent []tidy.Entry
+
+	// retagged asks for a scan, because a file changed after the last one.
+	retagged bool
+
 	// filedSinceIdle counts tracks filed since the pending queue was last
 	// empty, so one notification can cover a whole batch.
 	filedSinceIdle int
@@ -219,6 +237,7 @@ func main() {
 		probe:    youtube.NewProber(cfg.ytdlpBinary, 45*time.Second),
 		notifier: notify.New(cfg.ntfyURL),
 		probeSem: make(chan struct{}, 1),
+		albums:   deezer.New(deezer.DefaultURL, 15*time.Second),
 		// Ten wrong tokens in ten minutes lock a client out for fifteen.
 		guard: newAuthGuard(10, 10*time.Minute, 15*time.Minute),
 	}
@@ -255,6 +274,7 @@ func main() {
 		log.Printf("%d download(s) still pending, the worker will keep looking for them", n)
 	}
 
+	s.checkMusicDir()
 	s.resumeReceived()
 	go s.runWorker(ctx)
 	go s.runReconciler(ctx)

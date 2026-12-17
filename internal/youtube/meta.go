@@ -83,6 +83,8 @@ type Meta struct {
 	Title    string
 	Artist   string
 	Duration int
+	// Index is the place in its playlist, from 1. It is 0 for a single song.
+	Index int
 	// Degraded is true when the metadata came from the oEmbed fallback, which
 	// means Duration is unknown and the duplicate check is weaker.
 	Degraded bool
@@ -224,7 +226,7 @@ func (p *Prober) ProbePlaylist(ctx context.Context, rawURL string, limit int) (P
 	}
 
 	pl := Playlist{Title: raw.Title}
-	for _, e := range raw.Entries {
+	for i, e := range raw.Entries {
 		if e.ID == "" {
 			pl.Unavailable++ // Deleted or private entries carry no id.
 			continue
@@ -234,6 +236,7 @@ func (p *Prober) ProbePlaylist(ctx context.Context, rawURL string, limit int) (P
 			Title:    firstNonEmpty(e.Track, e.Title),
 			Artist:   firstNonEmpty(e.Artist, e.Uploader, e.Channel),
 			Duration: int(e.Duration),
+			Index:    i + 1,
 		})
 	}
 	return pl, nil
