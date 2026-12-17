@@ -158,3 +158,43 @@ func TestPersistenceSurvivesReload(t *testing.T) {
 		t.Error("video id lookup must survive a reload")
 	}
 }
+
+// Tidying the tags changes the artist a song is listed under. The video it came
+// from still identifies it, so the same link must not be downloaded again.
+func TestLearnVideosRecognisesARenamedSong(t *testing.T) {
+	c, path := newTestCatalog(t)
+	c.Replace([]Track{
+		{SongID: "s1", Title: "Pero Ya No", Artist: "Bad Bunny", Duration: 160},
+		{SongID: "s2", VideoID: "kept", Title: "Other", Artist: "Someone", Duration: 200},
+		{SongID: "s3", Title: "Copy", Artist: "Someone", Duration: 210},
+	})
+	const artist = "Bad Bunny, Benito A. Martinez Ocasio"
+	if _, ok := c.FindDuplicate(artist, "Pero Ya No", 160); ok {
+		t.Fatal("the name alone already matches, so this test proves nothing")
+	}
+
+	n := c.LearnVideos(map[string]string{"s1": "video1", "s2": "changed", "s3": "video1", "gone": "v"})
+	if n != 1 {
+		t.Errorf("learned %d, want 1: s2 has a video and s3 claims a taken one", n)
+	}
+	if got, ok := c.FindByVideo("video1"); !ok || got.SongID != "s1" {
+		t.Errorf("video1 = %+v, %v; want the first song that has it", got, ok)
+	}
+	if got, ok := c.FindByVideo("kept"); !ok || got.SongID != "s2" {
+		t.Errorf("kept = %+v, %v; a known video must not be replaced", got, ok)
+	}
+	if n := c.LearnVideos(map[string]string{"s1": "video1"}); n != 0 {
+		t.Errorf("learned %d the second time, want 0", n)
+	}
+
+	if err := c.Save(); err != nil {
+		t.Fatal(err)
+	}
+	again, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := again.FindByVideo("video1"); !ok || got.SongID != "s1" {
+		t.Errorf("after a restart video1 = %+v, %v", got, ok)
+	}
+}

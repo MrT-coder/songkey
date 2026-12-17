@@ -52,6 +52,7 @@ type Event struct {
 	// Batch is the id of the playlist job this song was requested with.
 	Batch     string `json:"batch,omitempty"`
 	BatchName string `json:"batchName,omitempty"`
+	Album     *Album `json:"album,omitempty"`
 	Playlist  string `json:"playlist,omitempty"`
 	Source    string `json:"source,omitempty"`
 	Folder    string `json:"folder,omitempty"`
@@ -159,7 +160,7 @@ func eventOf(p *Pending) Event {
 		State: p.State, Stage: p.Stage, Detail: p.Reason, File: p.Filename,
 		Seconds: p.Duration, Force: p.Force, URL: p.URL, Playlist: p.Playlist,
 		Batch: p.Batch, BatchName: p.BatchName, Source: p.Source, Folder: p.Folder,
-		Targets: p.Targets,
+		Targets: p.Targets, Album: p.Album,
 	}
 }
 
@@ -170,7 +171,7 @@ func jobOf(e Event) Pending {
 		State: e.State, Stage: e.Stage, Reason: e.Detail, Filename: e.File,
 		Duration: e.Seconds, Force: e.Force, URL: e.URL, Playlist: e.Playlist,
 		Batch: e.Batch, BatchName: e.BatchName, Source: e.Source, Folder: e.Folder, Created: e.Time, Updated: e.Time,
-		Targets: e.Targets,
+		Targets: e.Targets, Album: e.Album,
 	}
 }
 
@@ -207,7 +208,29 @@ func (c *Catalog) BatchJobs(batchID string) ([]Pending, error) {
 
 // Unresolved lists the songs whose most recent request failed and that are
 // neither in the library index nor being retried, newest first.
+//
+// A song that arrived some other way counts as present, by the same rule that
+// would skip it if it were requested again. One requested with force=1 does not:
+// there the library having it was no reason to stop.
 func (c *Catalog) Unresolved() ([]Pending, error) {
+	failed, err := c.failedRequests()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Pending, 0, len(failed))
+	for _, p := range failed {
+		if !p.Force && p.Playlist == "" {
+			if _, have := c.FindDuplicate(p.Artist, p.Title, p.Duration); have {
+				continue
+			}
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+// failedRequests is Unresolved judging by the video id alone.
+func (c *Catalog) failedRequests() ([]Pending, error) {
 	last, err := c.fold(func(Event) bool { return true }, func(e Event) string { return e.VideoID })
 	if err != nil {
 		return nil, err

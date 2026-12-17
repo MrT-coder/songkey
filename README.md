@@ -122,8 +122,9 @@ so the design avoids work rather than parallelising it:
   off (`METUBE_WATCH_INTERVAL=0`).
 - **Library scans are incremental and batched.** One scan covers every pending
   download; a full scan is never requested.
-- **No music files are mounted.** songkey speaks only HTTP, so it cannot touch
-  the library even by accident.
+- **No music files are needed.** songkey speaks only HTTP, so by default it cannot
+  touch the library even by accident. Tagging albums is the one feature that needs
+  the music folder, and it is off until you mount it.
 
 ## Quick start
 
@@ -135,7 +136,7 @@ directory, so finished downloads show up in the library.
 
 Every release publishes `ghcr.io/mrt-coder/songkey` for `linux/amd64` and
 `linux/arm64` (a Raspberry Pi works), so nothing is compiled on the server.
-Tags: `latest`, `0.3` and `0.3.0`.
+Tags: `latest`, `0.4` and `0.4.0`.
 
 Put [`songkey.yml`](songkey.yml) and your `.env` in one folder:
 
@@ -256,6 +257,37 @@ power cut continues after the restart.
 
 A link that names both a video and a playlist — a song shared while a playlist
 happened to be open — is treated as that single song.
+
+## Albums and artists
+
+YouTube names the channel instead of the artist and gives a video no album, so a
+library fills up with *Unknown Album* and several spellings of the same artist.
+With the music folder mounted, songkey fixes the tags of each download before it is
+filed:
+
+- **A playlist that is an album** (YouTube Music links with `OLAK5uy_`) becomes that
+  album, with its songs in order.
+- **A single song** goes to the real album it is on. If your library already has part
+  of that album, the song joins it.
+- **An artist keeps one name**: the spelling your library already uses. A song with
+  guests is filed under its main artist.
+- **A song no album lists** becomes a single, never *Unknown Album*.
+
+To turn it on, uncomment the two marked parts of `songkey.yml`, so that the folder
+MeTube downloads to is mounted and `MUSIC_DIR` points at it. The title, artist and
+album of the song are looked up in Deezer's public catalogue, which needs no account.
+
+Only the artist, album, album artist, track number and year change. The audio, cover,
+title and every other tag are kept byte for byte, and the file is replaced in one
+step, so a power cut cannot leave it half written. If a song cannot be tagged, it is
+filed as it came. `/status?job=<id>` shows the tags it got, or why it got none.
+
+When an artist publishes under another name, say so with
+`ARTIST_ALIASES=Other name=Artist;Another=Artist`.
+
+Only mp3 files are tagged, and only downloads that go through songkey: the files you
+already have are not touched, and neither is a download made in MeTube itself that
+ends before songkey sees it there (`METUBE_WATCH_INTERVAL`).
 
 ## When a download fails
 
@@ -411,7 +443,8 @@ A job's `state` is one of `received`, `queued`, `downloaded`, `retrying`, `filed
 `duplicate`, and `stage` says where it happened. A `retrying` job also carries
 `retries` and `next_try`. The job of a playlist request has `playlist` and an empty
 `video_id`; its songs point back to it with `batch`. `source` is `metube` for a
-download that was started in MeTube itself. `targets` lists the extra playlists of a
+download that was started in MeTube itself. `tagged` says which album and artist its
+file was given, or why it was left alone. `targets` lists the extra playlists of a
 job, in the same form as `target`: there can be several when the same song was
 asked for more than once. Once a playlist request is `expanded` it has no `targets`
 of its own; they are on its songs. A song skipped because another job is already
@@ -432,7 +465,7 @@ returns `{"cleared": 12, "kept": 1}`; `kept` counts the entries still in use.
   "indexed": 1212,
   "active": [ { "id": "3fa91c", "state": "queued", "...": "..." } ],
   "recent": [ { "id": "9b02de", "state": "failed", "reason": "…" } ],
-  "version": "v0.3.0",
+  "version": "v0.4.0",
   "features": ["target", "metube_clear"]
 }
 ```
@@ -463,7 +496,8 @@ Errors carry a stable `code` and a human `message`:
 See [`env.example`](env.example). Notable variables: `NAVIDROME_URL`,
 `NAVIDROME_USER`, `NAVIDROME_PASS`, `NAVIDROME_PLAYLIST`, `METUBE_URL`,
 `API_TOKEN`, `NTFY_URL` (optional phone notifications), `LISTEN_ADDR`,
-`RETRY_DELAYS`, `METUBE_WATCH_INTERVAL`.
+`RETRY_DELAYS`, `METUBE_WATCH_INTERVAL`, `MUSIC_DIR` and `ARTIST_ALIASES` (see
+[Albums and artists](#albums-and-artists)).
 
 ## Security notes
 

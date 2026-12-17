@@ -33,6 +33,7 @@ type jobView struct {
 	Duration int       `json:"duration"` // seconds, 0 when not known yet
 	Reason   string    `json:"reason,omitempty"`
 	Filename string    `json:"filename,omitempty"`
+	Tagged   string    `json:"tagged,omitempty"`
 	Force    bool      `json:"force"`
 	Attempts int       `json:"attempts"`
 	Created  time.Time `json:"created"`
@@ -98,7 +99,7 @@ func viewJob(j catalog.Pending) jobView {
 	v := jobView{
 		ID: j.ID, State: string(j.State), VideoID: j.VideoID, URL: j.URL,
 		Title: j.Title, Artist: j.Artist, Duration: j.Duration, Reason: j.Reason,
-		Filename: j.Filename, Force: j.Force, Attempts: j.Attempts,
+		Filename: j.Filename, Tagged: j.Tagged, Force: j.Force, Attempts: j.Attempts,
 		Created: j.Created, Updated: j.Updated,
 		Stage: string(j.Stage), Retries: j.Retries, Playlist: j.Playlist,
 		Batch: j.Batch, Source: j.Source,

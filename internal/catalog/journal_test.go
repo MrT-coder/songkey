@@ -178,3 +178,31 @@ func TestBatchJobsReportTheRetryOfASongInProgress(t *testing.T) {
 		t.Errorf("next try %v, retries %d; want %v and 2", got.NextTry, got.Retries, next)
 	}
 }
+
+// A song can arrive some other way after its request failed: under another link,
+// or copied into the folder by hand. The index then has it without this video id.
+func TestUnresolvedLeavesOutSongsTheLibraryHas(t *testing.T) {
+	c, _ := newTestCatalog(t)
+	c.Add(Track{SongID: "s1", Title: "Cruzzi - Ja Morant", Artist: "Cruzzi", Duration: 180})
+	fail := func(p Pending) {
+		c.AddPending(p)
+		c.Finish(p.VideoID, StateFailed, "boom")
+	}
+	fail(Pending{VideoID: "owned", Title: "Cruzzi - Ja Morant", Artist: "Cruzzi", Duration: 181})
+	fail(Pending{VideoID: "missing", Title: "Another Song", Artist: "Cruzzi", Duration: 180})
+	fail(Pending{VideoID: "longer", Title: "Cruzzi - Ja Morant", Artist: "Cruzzi", Duration: 400})
+	fail(Pending{VideoID: "forced", Title: "Cruzzi - Ja Morant", Artist: "Cruzzi", Duration: 180, Force: true})
+	fail(Pending{VideoID: "playlist:x", Playlist: "x", Title: "Cruzzi - Ja Morant"})
+
+	list, err := c.Unresolved()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, p := range list {
+		got[p.VideoID] = true
+	}
+	if len(got) != 4 || got["owned"] {
+		t.Errorf("unresolved = %v, want everything but the song the library has", got)
+	}
+}

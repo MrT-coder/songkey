@@ -34,12 +34,18 @@ type Client struct {
 
 // Song is a track as Navidrome knows it.
 type Song struct {
-	ID       string `json:"id"`
-	Title    string `json:"title"`
-	Artist   string `json:"artist"`
-	Album    string `json:"album"`
+	ID     string `json:"id"`
+	Title  string `json:"title"`
+	Artist string `json:"artist"`
+	Album  string `json:"album"`
+	// AlbumArtist and Year decide, with Album, which songs form one album.
+	AlbumArtist string `json:"displayAlbumArtist"`
+	Year        int    `json:"year"`
+
 	Duration int    `json:"duration"`
 	Path     string `json:"path"`
+	// Comment is where yt-dlp leaves the link a song was downloaded from.
+	Comment string `json:"comment"`
 }
 
 // Playlist is a playlist summary.

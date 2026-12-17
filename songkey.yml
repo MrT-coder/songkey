@@ -8,14 +8,15 @@
 # From a shell, the same is:
 #   docker compose -f songkey.yml pull && docker compose -f songkey.yml up -d
 #
-# The service only speaks HTTP to MeTube and Navidrome, so it never mounts the
-# music library and cannot touch the files.
+# The service only speaks HTTP to MeTube and Navidrome. It needs the music folder
+# for one thing, writing the album and artist of each download, and that is off
+# until the two parts marked "albums" are uncommented.
 
 services:
   songkey:
-    # "0.2" follows every 0.2.x fix but never jumps to 0.3, which may change
+    # "0.4" follows every 0.4.x fix but never jumps to 0.5, which may change
     # configuration or replies. Move it by hand after reading the release notes.
-    image: ghcr.io/mrt-coder/songkey:0.3
+    image: ghcr.io/mrt-coder/songkey:0.4
     container_name: songkey
     restart: unless-stopped
 
@@ -26,6 +27,13 @@ services:
       # The catalog must survive container recreation, otherwise the duplicate
       # index is rebuilt from scratch on every update.
       - ./data:/data
+      # albums (1 of 2): the folder MeTube downloads to, the same path that is on
+      # the left of ":/downloads" in the MeTube file.
+      # - /path/to/music:/music
+
+    # albums (2 of 2)
+    # environment:
+    #   MUSIC_DIR: /music
 
     # MeTube and Navidrome publish on the host, so reaching them through the
     # host gateway avoids joining — and risking — their existing networks.
